@@ -221,6 +221,21 @@ def count_labels_text(pdf_bytes, names, pages):
     return total, words_seen
 
 
+def count_labels_by_page(pdf_bytes, names):
+    """يعد الأسماء في كل صفحات الملف. يرجع (per_page, words): العد لكل صفحة وعدد كلمات النص فيها."""
+    import pdfplumber
+    per_page, words = {}, {}
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        for i, page in enumerate(pdf.pages, start=1):
+            lines, n = _page_lines(page)
+            per_page[i] = count_in_words(lines, names)
+            words[i] = n
+            flush = getattr(page, "flush_cache", None)
+            if flush:
+                flush()
+    return per_page, words
+
+
 # ---------------------------------------------------------------- تقدير بالعين (احتياطي)
 
 COUNT_PROMPT = """هذه لوحة قواعد من مخطط إنشائي. عد كم مرة تظهر كل قاعدة من الأسماء التالية في اللوحة (كل رمز قاعدة مكتوب بجانب مستطيل القاعدة يحسب مرة): {names}
