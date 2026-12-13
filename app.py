@@ -104,8 +104,44 @@ if manual:
               plain_width=pw, plain_depth=0.10, bars_per_m=b, diameter=14.0, layers=ly)
          for n, l, w, d, pl, pw, b, ly in DEFAULTS])[COLUMNS]
     blank["count"] = blank["count"].astype(float)
+    names = list(blank["name"])
+
+    # عد القواعد من نص الـPDF (مجاني، بدون ذكاء اصطناعي)
+    up = st.file_uploader("ارفع الـPDF لعدّ القواعد تلقائيا (اختياري ومجاني)", type=["pdf"], key="manual_pdf")
+    ver = 0
+    if up:
+        data = up.getvalue()
+        fid = hashlib.md5(data).hexdigest()
+        if st.session_state.get("m_fid") != fid:
+            with st.spinner("أعدّ القواعد في صفحات الملف..."):
+                per_page, words = pdf_reader.count_labels_by_page(data, names)
+            st.session_state.update(m_fid=fid, m_per=per_page, m_words=words, m_sel=None, m_ver=0)
+        per_page, words = st.session_state["m_per"], st.session_state["m_words"]
+
+        if sum(words.values()) == 0:
+            st.warning("الملف ما فيه نص أقدر أقرأه (الكتابة مرسومة كخطوط)، فما أقدر أعدّ منه. اكتب الأعداد بنفسك.")
+        else:
+            totals = {p: sum(c.values()) for p, c in per_page.items()}
+            hits = {p: c for p, c in per_page.items() if totals[p] > 0}
+            if not hits:
+                st.warning("ما لقيت أي رمز قاعدة في نص الملف. ممكن الرموز مكتوبة بشكل مختلف عن أسماء الجدول. اكتب الأعداد بنفسك.")
+            else:
+                st.markdown("**أين لقيت القواعد؟**")
+                st.dataframe(pd.DataFrame(hits).T.rename_axis("الصفحة").assign(المجموع=pd.Series(totals)))
+                best = [max(hits, key=lambda p: totals[p])]
+                sel = st.multiselect("صفحات لوحة القواعد (اللي يتعد منها)", list(hits), default=best,
+                                     help="اختر صفحة لوحة القواعد فقط، لأن صفحات التفاصيل تكرر نفس الرموز.")
+                if st.session_state.get("m_sel") != sel:
+                    st.session_state["m_sel"] = list(sel)
+                    st.session_state["m_ver"] += 1
+                ver = st.session_state["m_ver"]
+                for i, n in enumerate(names):
+                    c = sum(per_page[p][n] for p in sel)
+                    blank.loc[i, "count"] = float(c) if c else None
+                st.caption("الأعداد تحت جاءت من نص الملف. راجعها مع اللوحة وعدّلها لو لزم.")
+
     edited = st.data_editor(
-        blank, num_rows="dynamic", key="manual_editor",
+        blank, num_rows="dynamic", key=f"manual_editor_{ver}",
         column_config={k: st.column_config.Column(v) for k, v in LABELS.items() if k != "source"})
     show_results(edited, skip_empty_count=True)
     st.stop()
