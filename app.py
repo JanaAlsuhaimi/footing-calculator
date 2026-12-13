@@ -24,25 +24,78 @@ LABELS = {"name": "النموذج", "count": "العدد", "length": "الطول
 # ------------------------------------------------------------------ الإعدادات
 with st.sidebar:
     st.header("الإعدادات")
+    mode = st.radio("طريقة الإدخال", ["قراءة تلقائية من PDF (يحتاج مفتاح)", "إدخال يدوي (بدون مفتاح)"])
+    manual = mode.startswith("إدخال يدوي")
     waste = st.number_input("هالك الحديد %", 0.0, 30.0, 0.0)
     cover = st.number_input("الغطاء الخرساني (م)", 0.02, 0.15, COVER, step=0.005, format="%.3f")
-    use_ai_count = st.checkbox(
-        "لو اللوحة صورة بدون نص: قدّر العدد بالذكاء الاصطناعي", value=True,
-        help="التقدير بالعين أقل دقة من العد من النص، راجعه دائما.")
-
-    api_key = os.environ.get("ANTHROPIC_API_KEY", "")
-    if not api_key:
-        try:
-            api_key = st.secrets.get("ANTHROPIC_API_KEY", "")
-        except Exception:
-            api_key = ""
-    if not api_key:
-        api_key = st.text_input("مفتاح Anthropic API", type="password")
+    use_ai_count = False
+    api_key = ""
+    if not manual:
+        use_ai_count = st.checkbox(
+            "لو اللوحة صورة بدون نص: قدّر العدد بالذكاء الاصطناعي", value=True,
+            help="التقدير بالعين أقل دقة من العد من النص، راجعه دائما.")
+        api_key = os.environ.get("ANTHROPIC_API_KEY", "")
+        if not api_key:
+            try:
+                api_key = st.secrets.get("ANTHROPIC_API_KEY", "")
+            except Exception:
+                api_key = ""
+        if not api_key:
+            api_key = st.text_input("مفتاح Anthropic API", type="password")
 
 
 def get_client():
     import anthropic
     return anthropic.Anthropic(api_key=api_key)
+
+
+def show_results(edited):
+    """يحسب من الجدول ويعرض النتائج. يستعمله الوضعان (تلقائي ويدوي)."""
+    ready, incomplete = [], []
+    for rec in edited.to_dict("records"):
+        rec = {k: (None if pd.isna(v) else v) for k, v in rec.items()}
+        if not rec.get("name"):
+            continue
+        bad = missing_fields(rec)
+        if bad:
+            incomplete.append(f"{rec['name']} (ناقص: {', '.join(LABELS[b] for b in bad)})")
+        else:
+            ready.append(rec)
+
+    if incomplete:
+        st.warning("هذه القواعد ما دخلت في الحساب لأن فيها قيم ناقصة (مثل \"من الرسم\" في الجدول). "
+                   "عبّي القيم في الجدول فوق:\n\n- " + "\n- ".join(incomplete))
+
+    if ready:
+        results, total = calculate(ready, waste / 100, cover)
+        out = pd.DataFrame(results + [total]).rename(columns={
+            "name": "النموذج", "count": "العدد", "concrete": "خرسانة مسلحة م³",
+            "plain": "خرسانة عادية م³", "steel": "حديد كجم"})
+        st.subheader("النتائج")
+        st.dataframe(out.style.format({"خرسانة مسلحة م³": "{:.2f}", "خرسانة عادية م³": "{:.2f}",
+                                       "حديد كجم": "{:.0f}", "العدد": "{:.0f}"}),
+                     )
+        st.download_button("تحميل النتائج (CSV)", out.to_csv(index=False).encode("utf-8-sig"),
+                           "footing_results.csv", "text/csv")
+
+
+# ------------------------------------------------------------------ الوضع اليدوي
+if manual:
+    st.subheader("أدخل جدول القواعد بنفسك")
+    st.caption("اكتب كل نموذج في صف: الاسم والعدد والمقاسات بالمتر. الصفوف الفاضية تتجاهل. "
+               "تقدر تضيف صفوف بزر + أسفل الجدول.")
+    blank = pd.DataFrame({
+        "name": [""] * 8, "count": [None] * 8, "length": [None] * 8, "width": [None] * 8,
+        "depth": [None] * 8, "plain_length": [None] * 8, "plain_width": [None] * 8,
+        "plain_depth": [0.10] * 8, "bars_per_m": [None] * 8, "diameter": [14.0] * 8,
+        "layers": [1.0] * 8})
+    for col in COLUMNS[1:]:
+        blank[col] = blank[col].astype(float)
+    edited = st.data_editor(
+        blank, num_rows="dynamic", key="manual_editor",
+        column_config={k: st.column_config.Column(v) for k, v in LABELS.items() if k != "source"})
+    show_results(edited)
+    st.stop()
 
 
 # ------------------------------------------------------------------ رفع الملف
@@ -157,30 +210,4 @@ edited = st.data_editor(
     column_config={**{k: st.column_config.Column(v) for k, v in LABELS.items()},
                    "source": st.column_config.Column("مصدر العدد", disabled=True)})
 
-# ------------------------------------------------------------------ الحساب (تلقائي)
-ready, incomplete = [], []
-for rec in edited.to_dict("records"):
-    rec = {k: (None if pd.isna(v) else v) for k, v in rec.items()}
-    if not rec.get("name"):
-        continue
-    bad = missing_fields(rec)
-    if bad:
-        incomplete.append(f"{rec['name']} (ناقص: {', '.join(LABELS[b] for b in bad)})")
-    else:
-        ready.append(rec)
-
-if incomplete:
-    st.warning("هذه القواعد ما دخلت في الحساب لأن فيها قيم ناقصة (مثل \"من الرسم\" في الجدول). "
-               "عبّي القيم في الجدول فوق:\n\n- " + "\n- ".join(incomplete))
-
-if ready:
-    results, total = calculate(ready, waste / 100, cover)
-    out = pd.DataFrame(results + [total]).rename(columns={
-        "name": "النموذج", "count": "العدد", "concrete": "خرسانة مسلحة م³",
-        "plain": "خرسانة عادية م³", "steel": "حديد كجم"})
-    st.subheader("النتائج")
-    st.dataframe(out.style.format({"خرسانة مسلحة م³": "{:.2f}", "خرسانة عادية م³": "{:.2f}",
-                                   "حديد كجم": "{:.0f}", "العدد": "{:.0f}"}),
-                 )
-    st.download_button("تحميل النتائج (CSV)", out.to_csv(index=False).encode("utf-8-sig"),
-                       "footing_results.csv", "text/csv")
+show_results(edited)
