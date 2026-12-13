@@ -1,6 +1,7 @@
-# حاسبة القواعد المجانية: ترفع ملف PDF للمخطط وهي تعد القواعد من النص وتحسب تلقائياً.
+# حاسبة القواعد المجانية: ترفع ملف PDF للمخطط وهي تعد القواعد وتحسب تلقائياً.
 # شغلها بـ:  streamlit run app.py
 import hashlib
+import io
 import re
 import unicodedata
 from pathlib import Path
@@ -71,108 +72,4 @@ def load_base_table() -> pd.DataFrame:
                 for col in COLUMNS:
                     if col not in df.columns:
                         df[col] = None
-                return df[COLUMNS].copy()
-        except Exception:
-            pass
-    return pd.DataFrame(DEFAULT_FOOTINGS)[COLUMNS].copy()
-
-
-def count_from_pdf_text(pdf_bytes: bytes, names: list[str]) -> tuple[dict[str, int], int]:
-    counts = {n: 0 for n in names}
-    total_words = 0
-    patterns = {}
-    for n in names:
-        key = norm_ar(n)
-        if key:
-            patterns[n] = [key, key[::-1]]
-
-    with pdfplumber.open(io.BytesIO(pdf_bytes)) if "io" in globals() else pdfplumber.open(__import__("io").BytesIO(pdf_bytes)) as pdf:
-        for page in pdf.pages:
-            raw = page.extract_text() or ""
-            words = raw.split()
-            total_words += len(words)
-            compact = norm_ar(raw)
-            for n, vars_list in patterns.items():
-                hits = 0
-                for v in vars_list:
-                    hits = max(hits, len(re.findall(re.escape(v), compact)))
-                counts[n] += hits
-    return counts, total_words
-
-
-def show_results(edited: pd.DataFrame, waste_pct: float, cover_m: float):
-    ready, incomplete = [], []
-    for rec in edited.to_dict("records"):
-        rec = {k: (None if pd.isna(v) else v) for k, v in rec.items()}
-        if not rec.get("name"):
-            continue
-        bad = missing_fields(rec)
-        if bad:
-            incomplete.append(f"{rec['name']} (ناقص: {', '.join(LABELS[b] for b in bad)})")
-        else:
-            ready.append(rec)
-
-    if incomplete:
-        st.warning("هذه القواعد فيها قيم ناقصة ولم تدخل في الحساب:\n\n- " + "\n- ".join(incomplete))
-
-    if ready:
-        results, total = calculate(ready, waste_pct / 100.0, cover_m)
-        out = pd.DataFrame(results + [total]).rename(columns={
-            "name": "النموذج",
-            "count": "العدد",
-            "concrete": "خرسانة مسلحة م³",
-            "plain": "خرسانة عادية م³",
-            "steel": "حديد كجم",
-        })
-        st.subheader("النتائج النهائية")
-        st.dataframe(out.style.format({
-            "خرسانة مسلحة م³": "{:.2f}",
-            "خرسانة عادية م³": "{:.2f}",
-            "حديد كجم": "{:.0f}",
-            "العدد": "{:.0f}",
-        }))
-        st.download_button(
-            "تحميل النتائج (CSV)",
-            out.to_csv(index=False).encode("utf-8-sig"),
-            "footing_results.csv",
-            "text/csv",
-        )
-
-
-with st.sidebar:
-    st.header("الإعدادات")
-    waste = st.number_input("هالك الحديد %", 0.0, 30.0, 0.0)
-    cover = st.number_input("الغطاء الخرساني (م)", 0.02, 0.15, COVER, step=0.005, format="%.3f")
-
-uploaded = st.file_uploader("ارفع ملف المخطط (PDF)", type=["pdf"])
-if not uploaded:
-    st.info("ارفع ملف PDF وسيتولى التطبيق حساب الكميات تلقائياً وبشكل مجاني.")
-    st.stop()
-
-pdf_bytes = uploaded.getvalue()
-file_id = hashlib.md5(pdf_bytes).hexdigest()
-
-if st.session_state.get("free_file_id") != file_id:
-    base_df = load_base_table()
-    names = base_df["name"].astype(str).tolist()
-    counts, word_count = count_from_pdf_text(pdf_bytes, names)
-    base_df["count"] = base_df["name"].astype(str).map(counts).fillna(0).astype(float)
-    st.session_state["free_file_id"] = file_id
-    st.session_state["free_words"] = word_count
-    st.session_state["free_df"] = base_df
-    st.session_state["free_ver"] = st.session_state.get("free_ver", 0) + 1
-
-if st.session_state.get("free_words", 0) == 0:
-    st.info("الملف المرفوع يبدو أنه صورة بدون نص داخلي، لذلك تم تحميل القيم الافتراضية ويمكنك تعديل الأعداد والنتائج تُحسب مباشرة.")
-
-edited = st.data_editor(
-    st.session_state["free_df"],
-    num_rows="dynamic",
-    key=f"free_editor_{st.session_state.get('free_ver', 0)}",
-    column_config={
-        **{k: st.column_config.Column(v) for k, v in LABELS.items()},
-        "count": st.column_config.NumberColumn("العدد", min_value=0, step=1, format="%d"),
-    },
-)
-
-show_results(edited, waste, cover)
+                return df
