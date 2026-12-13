@@ -1,8 +1,7 @@
-# حاسبة القواعد: ترفع ملف PDF للمخطط وهي تقرأ الجدول وتعد القواعد وتحسب.
-# شغلها بـ:  streamlit run app.py
-import hashlib
-import os
+# حاسبة القواعد - نسخة مجانية بدون API
+# التشغيل: streamlit run app.py
 
+import hashlib
 import pandas as pd
 import streamlit as st
 
@@ -10,253 +9,229 @@ import pdf_reader
 from footings import calculate, missing_fields, COVER
 
 st.set_page_config(page_title="حاسبة القواعد", layout="wide")
-st.markdown("<style>.stApp{direction:rtl;text-align:right}</style>", unsafe_allow_html=True)
+st.markdown(
+    "<style>.stApp{direction:rtl;text-align:right}</style>",
+    unsafe_allow_html=True
+)
 st.title("حاسبة القواعد")
-st.caption("ارفع ملف الـPDF وخلّ التطبيق يقرأ جدول القواعد ويعدّها ويحسب الخرسانة والحديد.")
+st.caption(
+    "ارفع ملف PDF. يقرأ التطبيق النصوص أو يستخدم OCR للملفات المصوّرة، "
+    "ثم راجع بيانات الجدول والأعداد قبل الحساب."
+)
 
-COLUMNS = ["name", "count", "length", "width", "depth", "plain_length",
-           "plain_width", "plain_depth", "bars_per_m", "diameter", "layers"]
-LABELS = {"name": "النموذج", "count": "العدد", "length": "الطول", "width": "العرض",
-          "depth": "العمق", "plain_length": "طول عادية", "plain_width": "عرض عادية",
-          "plain_depth": "عمق عادية", "bars_per_m": "أسياخ/م", "diameter": "القطر",
-          "layers": "الطبقات", "source": "مصدر العدد"}
+COLUMNS = [
+    "name", "count", "length", "width", "depth",
+    "plain_length", "plain_width", "plain_depth",
+    "bars_per_m", "diameter", "layers"
+]
+LABELS = {
+    "name": "النموذج",
+    "count": "العدد",
+    "length": "الطول المسلح (م)",
+    "width": "العرض المسلح (م)",
+    "depth": "العمق المسلح (م)",
+    "plain_length": "طول العادية (م)",
+    "plain_width": "عرض العادية (م)",
+    "plain_depth": "عمق العادية (م)",
+    "bars_per_m": "أسياخ/م",
+    "diameter": "قطر السيخ (مم)",
+    "layers": "الطبقات",
+}
 
-# ------------------------------------------------------------------ الإعدادات
-with st.sidebar:
-    st.header("الإعدادات")
-    mode = st.radio("طريقة الإدخال", ["قراءة تلقائية من PDF (يحتاج مفتاح)", "إدخال يدوي (بدون مفتاح)"])
-    manual = mode.startswith("إدخال يدوي")
-    waste = st.number_input("هالك الحديد %", 0.0, 30.0, 0.0)
-    cover = st.number_input("الغطاء الخرساني (م)", 0.02, 0.15, COVER, step=0.005, format="%.3f")
-    use_ai_count = False
-    api_key = ""
-    if not manual:
-        use_ai_count = st.checkbox(
-            "لو اللوحة صورة بدون نص: قدّر العدد بالذكاء الاصطناعي", value=True,
-            help="التقدير بالعين أقل دقة من العد من النص، راجعه دائما.")
-        api_key = os.environ.get("ANTHROPIC_API_KEY", "")
-        if not api_key:
-            try:
-                api_key = st.secrets.get("ANTHROPIC_API_KEY", "")
-            except Exception:
-                api_key = ""
-        if not api_key:
-            api_key = st.text_input("مفتاح Anthropic API", type="password")
+def empty_row(name=""):
+    return {
+        "name": name, "count": None, "length": None, "width": None,
+        "depth": None, "plain_length": None, "plain_width": None,
+        "plain_depth": 0.10, "bars_per_m": None,
+        "diameter": 14.0, "layers": 1.0
+    }
 
-
-def get_client():
-    import anthropic
-    return anthropic.Anthropic(api_key=api_key)
-
-
-def show_results(edited, skip_empty_count=False):
-    """يحسب من الجدول ويعرض النتائج. يستعمله الوضعان (تلقائي ويدوي)."""
+def show_calculation(dataframe, waste, cover):
     ready, incomplete = [], []
-    for rec in edited.to_dict("records"):
+    for rec in dataframe.to_dict("records"):
         rec = {k: (None if pd.isna(v) else v) for k, v in rec.items()}
         if not rec.get("name"):
             continue
-        if skip_empty_count and rec.get("count") is None:
-            continue                      # ما انكتب لها عدد: نتجاهلها بدون تنبيه
         bad = missing_fields(rec)
         if bad:
-            incomplete.append(f"{rec['name']} (ناقص: {', '.join(LABELS[b] for b in bad)})")
+            incomplete.append(
+                f"{rec['name']} (ناقص: {', '.join(LABELS.get(x, x) for x in bad)})"
+            )
         else:
             ready.append(rec)
 
     if incomplete:
-        st.warning("هذه القواعد ما دخلت في الحساب لأن فيها قيم ناقصة (مثل \"من الرسم\" في الجدول). "
-                   "عبّي القيم في الجدول فوق:\n\n- " + "\n- ".join(incomplete))
+        st.warning(
+            "لم تدخل هذه القواعد في الحساب لوجود بيانات ناقصة:\n\n- "
+            + "\n- ".join(incomplete)
+        )
 
     if ready:
-        results, total = calculate(ready, waste / 100, cover)
-        out = pd.DataFrame(results + [total]).rename(columns={
-            "name": "النموذج", "count": "العدد", "concrete": "خرسانة مسلحة م³",
-            "plain": "خرسانة عادية م³", "steel": "حديد كجم"})
+        results, total = calculate(ready, waste / 100.0, cover)
+        output = pd.DataFrame(results + [total]).rename(columns={
+            "name": "النموذج",
+            "count": "العدد",
+            "concrete": "خرسانة مسلحة م³",
+            "plain": "خرسانة عادية م³",
+            "steel": "حديد كجم",
+        })
         st.subheader("النتائج")
-        st.dataframe(out.style.format({"خرسانة مسلحة م³": "{:.2f}", "خرسانة عادية م³": "{:.2f}",
-                                       "حديد كجم": "{:.0f}", "العدد": "{:.0f}"}),
-                     )
-        st.download_button("تحميل النتائج (CSV)", out.to_csv(index=False).encode("utf-8-sig"),
-                           "footing_results.csv", "text/csv")
+        st.dataframe(
+            output.style.format({
+                "خرسانة مسلحة م³": "{:.3f}",
+                "خرسانة عادية م³": "{:.3f}",
+                "حديد كجم": "{:.1f}",
+                "العدد": "{:.0f}",
+            }),
+            use_container_width=True
+        )
+        st.download_button(
+            "تحميل النتائج CSV",
+            output.to_csv(index=False).encode("utf-8-sig"),
+            "footing_results.csv",
+            "text/csv"
+        )
+    else:
+        st.info("أدخلي بيانات القواعد المطلوبة حتى تظهر الحسابات.")
 
+with st.sidebar:
+    st.header("الإعدادات")
+    waste = st.number_input("هالك الحديد %", 0.0, 30.0, 0.0, step=0.5)
+    cover = st.number_input(
+        "الغطاء الخرساني (م)", 0.02, 0.15, float(COVER),
+        step=0.005, format="%.3f"
+    )
+    st.caption("جميع عمليات القراءة محلية ومجانية، ولا تحتاج مفتاح API.")
 
-# ------------------------------------------------------------------ الوضع اليدوي
-if manual:
-    st.subheader("اكتب عدد كل قاعدة فقط")
-    st.caption("المقاسات جاهزة من جدول القواعد. اكتب العدد في عمود \"العدد\" والحساب يتحدث لحاله. "
-               "القواعد اللي ما كتبت لها عدد تتجاهل. لو مقاسات مشروعك تختلف، عدّلها في الجدول.")
-    # الاسم، الطول، العرض، العمق، طول عادية، عرض عادية، أسياخ/م، الطبقات
-    DEFAULTS = [
-        ("ق ر", 1.00, 1.00, 0.30, 1.20, 1.20, 5, 1),
-        ("ق /", 1.20, 1.00, 0.40, 1.40, 1.20, 5, 1),
-        ("ق /١", 1.40, 1.20, 0.40, 1.60, 1.40, 5, 1),
-        ("ق ١", 1.60, 1.30, 0.45, 1.80, 1.50, 6, 1),
-        ("ق ٢", 1.80, 1.40, 0.45, 2.00, 1.60, 6, 1),
-        ("ق ٣", 2.00, 1.50, 0.50, 2.20, 1.70, 6, 1),
-        ("ق ٤", 2.15, 1.55, 0.50, 2.35, 1.75, 6, 1),
-        ("ق ٥", 2.35, 1.65, 0.55, 2.55, 1.85, 7, 1),
-        ("ق ٦", 2.50, 1.70, 0.55, 2.70, 1.90, 7, 1),
-        ("ق م", 2.30, 2.20, 0.40, 2.50, 2.40, 5, 2),   # في الجدول "من الرسم": راجع مقاسها
-    ]
-    blank = pd.DataFrame(
-        [dict(name=n, count=None, length=l, width=w, depth=d, plain_length=pl,
-              plain_width=pw, plain_depth=0.10, bars_per_m=b, diameter=14.0, layers=ly)
-         for n, l, w, d, pl, pw, b, ly in DEFAULTS])[COLUMNS]
-    blank["count"] = blank["count"].astype(float)
-    names = list(blank["name"])
+uploaded = st.file_uploader("ارفع ملف المخطط PDF", type=["pdf"])
 
-    # عد القواعد من نص الـPDF (مجاني، بدون ذكاء اصطناعي)
-    up = st.file_uploader("ارفع الـPDF لعدّ القواعد تلقائيا (اختياري ومجاني)", type=["pdf"], key="manual_pdf")
-    ver = 0
-    if up:
-        data = up.getvalue()
-        fid = hashlib.md5(data).hexdigest()
-        if st.session_state.get("m_fid") != fid:
-            with st.spinner("أعدّ القواعد في صفحات الملف..."):
-                per_page, words = pdf_reader.count_labels_by_page(data, names)
-            st.session_state.update(m_fid=fid, m_per=per_page, m_words=words, m_sel=None, m_ver=0)
-        per_page, words = st.session_state["m_per"], st.session_state["m_words"]
-
-        if sum(words.values()) == 0:
-            st.warning("الملف ما فيه نص أقدر أقرأه (الكتابة مرسومة كخطوط)، فما أقدر أعدّ منه. اكتب الأعداد بنفسك.")
-        else:
-            totals = {p: sum(c.values()) for p, c in per_page.items()}
-            hits = {p: c for p, c in per_page.items() if totals[p] > 0}
-            if not hits:
-                st.warning("ما لقيت أي رمز قاعدة في نص الملف. ممكن الرموز مكتوبة بشكل مختلف عن أسماء الجدول. اكتب الأعداد بنفسك.")
-            else:
-                st.markdown("**أين لقيت القواعد؟**")
-                st.dataframe(pd.DataFrame(hits).T.rename_axis("الصفحة").assign(المجموع=pd.Series(totals)))
-                best = [max(hits, key=lambda p: totals[p])]
-                sel = st.multiselect("صفحات لوحة القواعد (اللي يتعد منها)", list(hits), default=best,
-                                     help="اختر صفحة لوحة القواعد فقط، لأن صفحات التفاصيل تكرر نفس الرموز.")
-                if st.session_state.get("m_sel") != sel:
-                    st.session_state["m_sel"] = list(sel)
-                    st.session_state["m_ver"] += 1
-                ver = st.session_state["m_ver"]
-                for i, n in enumerate(names):
-                    c = sum(per_page[p][n] for p in sel)
-                    blank.loc[i, "count"] = float(c) if c else None
-                st.caption("الأعداد تحت جاءت من نص الملف. راجعها مع اللوحة وعدّلها لو لزم.")
-
-    edited = st.data_editor(
-        blank, num_rows="dynamic", key=f"manual_editor_{ver}",
-        column_config={k: st.column_config.Column(v) for k, v in LABELS.items() if k != "source"})
-    show_results(edited, skip_empty_count=True)
-    st.stop()
-
-
-# ------------------------------------------------------------------ رفع الملف
-uploaded = st.file_uploader("ملف المخطط (PDF)", type=["pdf"])
-if not uploaded:
-    st.info("ارفع ملف PDF للبدء.")
+if uploaded is None:
+    st.info("ارفعي ملف PDF للبدء.")
     st.stop()
 
 pdf_bytes = uploaded.getvalue()
 file_id = hashlib.md5(pdf_bytes).hexdigest()
+
 if st.session_state.get("file_id") != file_id:
-    st.session_state.clear()          # ملف جديد: نبدأ من الصفر
+    st.session_state.clear()
     st.session_state["file_id"] = file_id
 
 with st.spinner("أفحص صفحات الملف..."):
-    n_pages = pdf_reader.page_count(pdf_bytes)
-    if "table_pages" not in st.session_state:
-        st.session_state["table_pages"] = pdf_reader.find_table_pages(pdf_bytes)
+    total_pages = pdf_reader.page_count(pdf_bytes)
+    if "detected_table_pages" not in st.session_state:
+        st.session_state["detected_table_pages"] = pdf_reader.find_table_pages(pdf_bytes)
 
-detected = st.session_state["table_pages"]
+st.caption(f"عدد صفحات الملف: {total_pages}")
+
+st.subheader("1. قراءة جدول القواعد")
+detected = st.session_state["detected_table_pages"]
+default_table_pages = detected if detected else []
 table_pages = st.multiselect(
-    "صفحات جدول القواعد", list(range(1, n_pages + 1)), default=detected,
-    help="يكتشفها التطبيق من النص. لو ما اكتشفها (ملف مصور) اخترها بنفسك.")
+    "حددي صفحات جدول القواعد",
+    options=list(range(1, total_pages + 1)),
+    default=default_table_pages,
+    help="إذا لم يكتشف التطبيق صفحة الجدول تلقائيًا، اختاريها يدويًا."
+)
 
-# ------------------------------------------------------------------ التحليل
-if st.button("حلّل الملف", type="primary"):
+if st.button("استخراج نص جدول القواعد مجانًا", type="primary"):
     if not table_pages:
-        st.error("اختر صفحة جدول القواعد أولا.")
-        st.stop()
-    if not api_key:
-        st.error("أدخل مفتاح Anthropic API في الشريط الجانبي.")
-        st.stop()
-    try:
-        client = get_client()
-        with st.spinner("أقرأ جدول القواعد..."):
-            rows = pdf_reader.read_table_ai(client, pdf_bytes, table_pages)
-        if not rows:
-            st.error("ما قدرت أستخرج أي صف من الجدول.")
-            st.stop()
+        st.error("اختاري صفحة جدول القواعد أولًا.")
+    else:
+        with st.spinner("أستخرج النص باستخدام PDF أو OCR..."):
+            extracted = pdf_reader.extract_table_text(pdf_bytes, table_pages)
+        st.session_state["table_ocr_text"] = extracted
+        st.session_state["table_rows"] = pdf_reader.suggest_table_rows(extracted)
 
-        names = [r["name"] for r in rows]
-        other_pages = [p for p in range(1, n_pages + 1) if p not in table_pages]
-        per_page, words = {}, {}
-        with st.spinner("أعد القواعد في اللوحات..."):
-            for p in other_pages:
-                per_page[p], words[p] = pdf_reader.count_labels_text(pdf_bytes, names, [p])
-
-        st.session_state.update(rows=rows, per_page=per_page, words=words,
-                                ai_counts={}, version=0, selected=None)
-    except Exception as e:
-        st.error(f"صار خطأ أثناء التحليل: {e}")
-        st.stop()
-
-if "rows" not in st.session_state:
-    st.stop()
-
-# ------------------------------------------------------------------ اختيار صفحات اللوحة
-rows = st.session_state["rows"]
-per_page = st.session_state["per_page"]
-words = st.session_state["words"]
-names = [r["name"] for r in rows]
-
-page_totals = {p: sum(c.values()) for p, c in per_page.items()}
-if page_totals:
-    st.subheader("أين لقيت القواعد؟")
-    st.dataframe(
-        pd.DataFrame(per_page).T.rename_axis("الصفحة").assign(المجموع=pd.Series(page_totals)),
+if "table_ocr_text" in st.session_state:
+    with st.expander("النص المستخرج من صفحات الجدول", expanded=False):
+        st.text_area(
+            "راجعي النص المستخرج",
+            st.session_state["table_ocr_text"],
+            height=220
         )
 
-best = [max(page_totals, key=page_totals.get)] if page_totals and max(page_totals.values()) > 0 else []
-plan_pages = st.multiselect(
-    "صفحات لوحة القواعد (اللي يتعد منها)", list(per_page), default=best,
-    help="اختر صفحة لوحة القواعد فقط. الصفحات الثانية (تفاصيل، مقاطع) ممكن تكرر نفس الرموز وتزود العدد.")
+st.info(
+    "مهم: OCR مجاني، لكنه قد يخطئ في قراءة الأرقام أو ترتيب أعمدة الجدول الهندسي. "
+    "راجعي المقاسات والتسليح من المخطط قبل اعتماد الحسابات."
+)
 
-# تحديث عمود العدد لما تتغير الصفحات
-if st.session_state.get("selected") != plan_pages:
-    counts = {n: 0 for n in names}
-    sources = {n: "نص PDF" for n in names}
-    for p in plan_pages:
-        for n, c in per_page[p].items():
-            counts[n] += c
-        if words[p] == 0 and use_ai_count and api_key:        # صفحة مصورة بدون نص
-            if p not in st.session_state["ai_counts"]:
-                with st.spinner(f"أقدّر العدد من صورة الصفحة {p}..."):
-                    st.session_state["ai_counts"][p] = pdf_reader.count_labels_ai(
-                        get_client(), pdf_bytes, names, [p])
-            for n, c in st.session_state["ai_counts"][p].items():
-                counts[n] += c
-            sources = {n: "تقدير AI (راجعه)" for n in names}
-    st.session_state["counts"] = counts
-    st.session_state["sources"] = sources
-    st.session_state["selected"] = list(plan_pages)
-    st.session_state["version"] += 1
+st.subheader("2. جدول بيانات القواعد")
+if "table_rows" not in st.session_state:
+    st.session_state["table_rows"] = [
+        empty_row("ق 1"),
+        empty_row("ق 2"),
+    ]
 
-if plan_pages and all(words[p] == 0 for p in plan_pages) and not use_ai_count:
-    st.warning("الصفحة المختارة مصورة بدون نص، فما أقدر أعد منها. أدخل الأعداد يدويا.")
+rows = st.session_state["table_rows"]
+table_df = pd.DataFrame(rows)
+for col in COLUMNS:
+    if col not in table_df.columns:
+        table_df[col] = None
+table_df = table_df[COLUMNS]
 
-table = pd.DataFrame(rows)[COLUMNS]
-table["count"] = table["name"].map(st.session_state["counts"])
-table["source"] = table["name"].map(st.session_state["sources"])
+edited_table = st.data_editor(
+    table_df,
+    num_rows="dynamic",
+    use_container_width=True,
+    key="footing_table_editor",
+    column_config={
+        "name": st.column_config.TextColumn("النموذج", required=True),
+        "count": st.column_config.NumberColumn("العدد", min_value=0, step=1),
+        "length": st.column_config.NumberColumn("الطول المسلح (م)", min_value=0.0, step=0.05, format="%.3f"),
+        "width": st.column_config.NumberColumn("العرض المسلح (م)", min_value=0.0, step=0.05, format="%.3f"),
+        "depth": st.column_config.NumberColumn("العمق المسلح (م)", min_value=0.0, step=0.05, format="%.3f"),
+        "plain_length": st.column_config.NumberColumn("طول العادية (م)", min_value=0.0, step=0.05, format="%.3f"),
+        "plain_width": st.column_config.NumberColumn("عرض العادية (م)", min_value=0.0, step=0.05, format="%.3f"),
+        "plain_depth": st.column_config.NumberColumn("عمق العادية (م)", min_value=0.0, step=0.01, format="%.3f"),
+        "bars_per_m": st.column_config.NumberColumn("أسياخ/م", min_value=0.0, step=1.0),
+        "diameter": st.column_config.NumberColumn("قطر السيخ (مم)", min_value=0.0, step=1.0),
+        "layers": st.column_config.NumberColumn("الطبقات", min_value=1.0, step=1.0),
+    }
+)
 
-if (table["count"] == 0).any():
-    zero = "، ".join(table.loc[table["count"] == 0, "name"])
-    st.warning(f"ما لقيت هذه القواعد في اللوحة (العدد صفر): {zero}. "
-               "ممكن رمزها في اللوحة مكتوب بشكل مختلف عن الجدول، أو ما تُستخدم. عدّل العدد يدويا لو لزم.")
+st.subheader("3. عدّ القواعد من صفحات اللوحة")
+drawing_pages = st.multiselect(
+    "اختاري صفحات توزيع القواعد",
+    options=list(range(1, total_pages + 1)),
+    default=[],
+    help="اختاري صفحات المخطط التي تظهر فيها رموز القواعد، وليس صفحات التفاصيل المكررة."
+)
 
-# ------------------------------------------------------------------ الجدول القابل للتعديل
-st.subheader("راجع الأرقام (تقدر تعدلها)")
-edited = st.data_editor(
-    table, num_rows="dynamic",
-    key=f"editor_{st.session_state['version']}",
-    column_config={**{k: st.column_config.Column(v) for k, v in LABELS.items()},
-                   "source": st.column_config.Column("مصدر العدد", disabled=True)})
+names = [
+    str(v).strip()
+    for v in edited_table["name"].tolist()
+    if pd.notna(v) and str(v).strip()
+]
 
-show_results(edited)
+if names and drawing_pages:
+    if st.button("عدّ رموز القواعد"):
+        with st.spinner("أعدّ الرموز من النص أو OCR..."):
+            per_page, word_counts = pdf_reader.count_labels_by_page(
+                pdf_bytes, names, pages=drawing_pages
+            )
+        st.session_state["detected_counts"] = per_page
+        st.session_state["detected_word_counts"] = word_counts
+
+if "detected_counts" in st.session_state:
+    count_data = st.session_state["detected_counts"]
+    detected_totals = {name: 0 for name in names}
+    for page_counts in count_data.values():
+        for name, value in page_counts.items():
+            detected_totals[name] = detected_totals.get(name, 0) + int(value)
+
+    st.write("الأعداد المستخرجة — راجعيها مع اللوحة:")
+    st.dataframe(
+        pd.DataFrame(
+            [{"النموذج": name, "العدد المستخرج": value}
+             for name, value in detected_totals.items()]
+        ),
+        use_container_width=True
+    )
+    if st.button("نقل الأعداد المستخرجة إلى جدول القواعد"):
+        updated = edited_table.copy()
+        updated["count"] = updated["name"].map(detected_totals)
+        st.session_state["table_rows"] = updated.to_dict("records")
+        st.rerun()
+
+st.subheader("4. الحساب")
+show_calculation(edited_table, waste, cover)
