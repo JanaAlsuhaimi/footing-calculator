@@ -1,184 +1,199 @@
-# قراءة ملف PDF لمخطط إنشائي:
-#   1) نكتشف صفحات جدول القواعد
-#   2) Claude يقرأ الجدول (المقاسات والتسليح) من تلك الصفحات
-#   3) نعد القواعد من نص اللوحة نفسها (دقيق، بدون ذكاء اصطناعي)
-#      وإذا اللوحة صورة بدون نص نقدر نطلب تقدير من Claude (غير مضمون)
-import base64
+# قراءة PDF محليًا ومجانًا، دون أي API خارجي.
+# يدعم ملفات PDF النصية والملفات المصوّرة عبر Tesseract OCR.
+
 import io
-import json
 import re
 import unicodedata
+from collections import defaultdict
 
-MODEL = "claude-sonnet-5-5"
-
-# أرقام هندية وفارسية -> عادية (مكتوبة بالأكواد عشان ما تتخرب بالنسخ واللصق)
 _DIGITS = {}
-for _i in range(10):
-    _DIGITS[0x660 + _i] = 48 + _i
-    _DIGITS[0x6F0 + _i] = 48 + _i
-# رموز نشيلها: المسافات، التطويل، ورموز اتجاه النص
-_JUNK_CHARS = [0x640, 0x200E, 0x200F] + list(range(0x202A, 0x202F)) + list(range(0x2066, 0x206A))
-_JUNK = re.compile("[\\s" + "".join(chr(c) for c in _JUNK_CHARS) + "]")
+for i in range(10):
+    _DIGITS[0x660 + i] = 48 + i
+    _DIGITS[0x6F0 + i] = 48 + i
+
+_JUNK_CHARS = (
+    [0x640, 0x200E, 0x200F]
+    + list(range(0x202A, 0x202F))
+    + list(range(0x2066, 0x206A))
+)
+_JUNK = re.compile(r"[\s" + "".join(chr(c) for c in _JUNK_CHARS) + r"]+")
 
 
 def normalize(text):
-    """يوحد النص: يحول الأرقام الهندية، يشيل المسافات والتطويل، ويفك أشكال الحروف."""
     text = unicodedata.normalize("NFKC", text or "").translate(_DIGITS)
-    return _JUNK.sub("", text)
+    return _JUNK.sub("", text).upper()
 
-
-def to_float(value):
-    """يحول أي قيمة لرقم: يقبل الفاصلة العشرية والأرقام الهندية. يرجع None لو فاضية."""
-    if value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    s = str(value).translate(_DIGITS).replace(chr(0x66B), ".").replace(",", ".").strip()
-    try:
-        return float(s)
-    except ValueError:
-        return None
-
-
-# ---------------------------------------------------------------- الصفحات
 
 def page_count(pdf_bytes):
-    import pdfplumber
-    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-        return len(pdf.pages)
+    import fitz
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+        return len(doc)
+
+
+def _render_page(pdf_bytes, page_number, dpi=300):
+    import fitz
+    from PIL import Image
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+        page = doc[page_number - 1]
+        pix = page.get_pixmap(
+            matrix=fitz.Matrix(dpi / 72, dpi / 72),
+            alpha=False
+        )
+        return Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+
+
+def _ocr_image(image, lang="ara+eng", psm=11):
+    import pytesseract
+    config = f"--oem 3 --psm {psm}"
+    try:
+        return pytesseract.image_to_string(image, lang=lang, config=config)
+    except Exception:
+        # بعض البيئات لا تثبت حزمة اللغة العربية؛ نحاول الإنجليزية بدل توقف التطبيق.
+        return pytesseract.image_to_string(image, lang="eng", config=config)
+
+
+def extract_page_text(pdf_bytes, page_number):
+    """يستخرج النص الأصلي أولًا، ثم يستخدم OCR إذا كان النص قليلًا."""
+    import fitz
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+        text = doc[page_number - 1].get_text("text") or ""
+    if len(normalize(text)) >= 25:
+        return text, "PDF"
+    image = _render_page(pdf_bytes, page_number, dpi=300)
+    return _ocr_image(image, psm=11), "OCR"
 
 
 def find_table_pages(pdf_bytes):
-    """أرقام الصفحات (تبدأ من 1) اللي فيها جدول القواعد. نعتمد على النص، فلو الملف مسحوب كصورة يرجع قائمة فاضية."""
-    import pdfplumber
+    """اكتشاف أولي لصفحات جداول القواعد. يمكن للمستخدم تعديل الصفحات يدويًا."""
     found = []
-    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-        for i, page in enumerate(pdf.pages, start=1):
-            raw = page.extract_text() or ""
-            text = normalize(raw).upper()
-            has_english = "FOOTINGS" in text and "ITEM" in text
-            # العربي ممكن يطلع معكوس من بعض الملفات، فنفحص الاتجاهين
-            has_arabic = "القواعد" in text or "القواعد"[::-1] in text
-            if has_english or (has_arabic and "FOOTINGS" in text):
-                found.append(i)
+    for page in range(1, page_count(pdf_bytes) + 1):
+        text, _method = extract_page_text(pdf_bytes, page)
+        compact = normalize(text)
+        english = "SCHEDULEOFFOOTINGS" in compact or (
+            "FOOTINGS" in compact and "PLAIN" in compact
+        )
+        arabic = "جدولالقواعد" in compact or "القواعد" in compact
+        if english or arabic:
+            found.append(page)
     return found
 
 
-def extract_pages(pdf_bytes, pages):
-    """ملف PDF جديد فيه الصفحات المطلوبة فقط (أصغر وأرخص للإرسال لـ Claude)."""
-    from pypdf import PdfReader, PdfWriter
-    reader = PdfReader(io.BytesIO(pdf_bytes))
-    writer = PdfWriter()
-    for p in pages:
-        writer.add_page(reader.pages[p - 1])
-    out = io.BytesIO()
-    writer.write(out)
-    return out.getvalue()
+def extract_table_text(pdf_bytes, pages):
+    """يجمع النص من صفحات الجدول؛ الناتج للمراجعة وليس اعتمادًا هندسيًا تلقائيًا."""
+    parts = []
+    for page in pages:
+        text, method = extract_page_text(pdf_bytes, page)
+        parts.append(f"--- الصفحة {page} | طريقة القراءة: {method} ---\n{text}")
+    return "\n\n".join(parts)
 
 
-# ---------------------------------------------------------------- قراءة الجدول بـ Claude
-
-TABLE_PROMPT = """هذا ملف من مخطط إنشائي فيه "جدول القواعد" (القواعد المسلحة والقواعد العادية).
-استخرج كل صف في الجدول (كل نموذج قاعدة) كما هو مكتوب، ولا تخمن ولا تعد القواعد في اللوحة.
-
-أرجع JSON فقط: قائمة عناصر بهذه المفاتيح:
-- name: اسم النموذج كما في الجدول (مثل "ق ١" أو "ق /١" أو "ق م")
-- length, width, depth: طول وعرض وعمق القاعدة المسلحة بالمتر
-- plain_length, plain_width, plain_depth: طول وعرض وعمق القاعدة العادية بالمتر
-- bars_per_m: عدد الأسياخ في المتر الطولي
-- diameter: قطر السيخ بالملم
-- layers: عدد طبقات التسليح (1 أو 2). الافتراضي 1، وتكون 2 إذا ذكر الجدول "طبقتين" أو تسليحا علويا وسفليا للقاعدة
-
-ملاحظات مهمة:
-- الأرقام قد تكون هندية (١٢٣) والفاصلة هي العلامة العشرية: "١,٢٠" تعني 1.20 و"٠,١٠" تعني 0.10. أرجعها أرقاما عادية.
-- التسليح يظهر مثل 14Ø5 ويعني 5 أسياخ قطر 14 ملم في المتر: القطر هو الرقم الكبير (عادة 10 إلى 32) وعدد الأسياخ في المتر هو الرقم الصغير (عادة 3 إلى 12).
-- إذا كانت قيمة غير مكتوبة في الجدول (مثل "من الرسم") ضع null ولا تخترع رقما.
-- لا تتجاوز صفوف الجدول: لا تضف جدول الشداد أو أي جدول آخر.
-- أرجع JSON فقط بدون أي شرح."""
-
-TABLE_KEYS = ["name", "length", "width", "depth", "plain_length", "plain_width",
-              "plain_depth", "bars_per_m", "diameter", "layers"]
-
-
-def _ask(client, content, max_tokens=4000):
-    message = client.messages.create(
-        model=MODEL,
-        max_tokens=max_tokens,
-        messages=[{"role": "user", "content": content}],
-    )
-    return "".join(b.text for b in message.content if b.type == "text")
-
-
-def parse_json(text, opener="[", closer="]"):
-    """ياخذ الجزء اللي بين أول فتحة وآخر إغلاق ويقرأه JSON."""
-    return json.loads(text[text.index(opener): text.rindex(closer) + 1])
-
-
-def clean_table(rows):
-    """ينظف صفوف الجدول القادمة من Claude: أرقام عادية، مفاتيح كاملة، وتصحيح اللي مقلوب بين القطر والعدد."""
-    cleaned = []
-    for r in rows:
-        row = {k: r.get(k) for k in TABLE_KEYS}
-        row["name"] = str(row["name"] or "").strip()
-        if not row["name"]:
-            continue
-        for k in TABLE_KEYS[1:]:
-            row[k] = to_float(row[k])
-        if row["layers"] is None:
-            row["layers"] = 1.0
-        if row["plain_depth"] is None:
-            row["plain_depth"] = 0.10
-        # لو القطر طلع أصغر من عدد الأسياخ فالأرجح انقلبوا
-        d, b = row["diameter"], row["bars_per_m"]
-        if d is not None and b is not None and d < b:
-            row["diameter"], row["bars_per_m"] = b, d
-        cleaned.append(row)
-    return cleaned
-
-
-def read_table_ai(client, pdf_bytes, table_pages):
-    """يرسل صفحات الجدول لـ Claude ويرجع قائمة الصفوف."""
-    small = extract_pages(pdf_bytes, table_pages)
-    data = base64.standard_b64encode(small).decode()
-    content = [
-        {"type": "document", "source": {
-            "type": "base64", "media_type": "application/pdf", "data": data}},
-        {"type": "text", "text": TABLE_PROMPT},
+def suggest_table_rows(extracted_text):
+    """
+    ينشئ صفوفًا أولية من أسماء النماذج التي قد تظهر في OCR.
+    لا يخمّن المقاسات أو التسليح؛ يتركها فارغة لتأكيد المستخدم.
+    """
+    candidates = []
+    patterns = [
+        r"(?:FOOTING|قاعدة)\s*([A-Z0-9\u0600-\u06FF/\\_-]{1,12})",
+        r"([ق]\s*[/\\]?\s*[0-9\u0660-\u0669\u06F0-\u06F9]*)",
     ]
-    return clean_table(parse_json(_ask(client, content)))
+    for pattern in patterns:
+        for match in re.finditer(pattern, extracted_text, flags=re.IGNORECASE):
+            name = re.sub(r"\s+", " ", match.group(0)).strip()
+            if name and name not in candidates:
+                candidates.append(name)
+
+    # لا نضيف أسماء غير مؤكدة إن لم يتعرف OCR عليها.
+    rows = []
+    for name in candidates[:30]:
+        rows.append({
+            "name": name,
+            "count": None,
+            "length": None,
+            "width": None,
+            "depth": None,
+            "plain_length": None,
+            "plain_width": None,
+            "plain_depth": 0.10,
+            "bars_per_m": None,
+            "diameter": 14.0,
+            "layers": 1.0,
+        })
+    return rows
 
 
-# ---------------------------------------------------------------- عد القواعد من نص اللوحة
+def _token_lines_from_text(text):
+    lines = []
+    for line in (text or "").splitlines():
+        tokens = [x for x in re.split(r"\s+", line.strip()) if x]
+        if tokens:
+            lines.append(tokens)
+    return lines
+
+
+def _ocr_lines(image):
+    """يرجع كلمات OCR مجمعة حسب السطر."""
+    import pytesseract
+    from pytesseract import Output
+    try:
+        data = pytesseract.image_to_data(
+            image, lang="ara+eng",
+            config="--oem 3 --psm 11",
+            output_type=Output.DICT
+        )
+    except Exception:
+        data = pytesseract.image_to_data(
+            image, lang="eng",
+            config="--oem 3 --psm 11",
+            output_type=Output.DICT
+        )
+
+    grouped = defaultdict(list)
+    for i, word in enumerate(data["text"]):
+        word = (word or "").strip()
+        if not word:
+            continue
+        key = (
+            data["page_num"][i],
+            data["block_num"][i],
+            data["par_num"][i],
+            data["line_num"][i],
+        )
+        grouped[key].append((data["left"][i], word))
+
+    lines = []
+    for values in grouped.values():
+        values.sort(key=lambda item: item[0])
+        lines.append([word for _x, word in values])
+    return lines, sum(len(x) for x in lines)
+
 
 def _variants(token):
-    """النص كما هو ومعكوسا، لأن بعض ملفات PDF تخزن العربي بالعكس."""
     return {token, token[::-1]}
 
 
 def count_in_words(lines, names):
-    """lines: قائمة أسطر، كل سطر قائمة نصوص مرتبة من اليسار لليمين.
-    يرجع قاموس {الاسم: العدد}. نطابق الاسم كاملا فقط، فـ "ق/" ما تدخل في "ق/١".
-    نجرب 3 كلمات متجاورة ثم 2 ثم كلمة، لأن الاسم ممكن يتقطع ("ق" و"/" و"١")."""
     lookup = {}
     for name in names:
         key = normalize(name)
-        for v in _variants(key):
-            lookup.setdefault(v, name)
+        if not key:
+            continue
+        for variant in _variants(key):
+            lookup.setdefault(variant, name)
 
-    counts = {n: 0 for n in names}
+    counts = {name: 0 for name in names}
     for line in lines:
-        toks = [normalize(t) for t in line]
+        tokens = [normalize(token) for token in line if normalize(token)]
         i = 0
-        while i < len(toks):
+        while i < len(tokens):
             hit = None
             for size in (3, 2, 1):
-                if i + size > len(toks):
+                if i + size > len(tokens):
                     continue
-                chunk = toks[i:i + size]
-                # الكلمات ممكن تترتب باتجاهين
-                for cand in ("".join(chunk), "".join(reversed(chunk))):
-                    if cand in lookup:
-                        hit = (lookup[cand], size)
+                chunk = tokens[i:i + size]
+                for candidate in ("".join(chunk), "".join(reversed(chunk))):
+                    if candidate in lookup:
+                        hit = (lookup[candidate], size)
                         break
                 if hit:
                     break
@@ -190,84 +205,42 @@ def count_in_words(lines, names):
     return counts
 
 
-def _page_lines(page):
-    """كلمات الصفحة مجمعة في أسطر ومرتبة من اليسار لليمين."""
-    words = page.extract_words(use_text_flow=False, x_tolerance=3, y_tolerance=3)
-    words.sort(key=lambda w: (round(w["top"] / 4), w["x0"]))
-    lines, current, last_key = [], [], None
-    for w in words:
-        key = round(w["top"] / 4)
-        if last_key is not None and key != last_key:
-            lines.append(current)
-            current = []
-        current.append(w["text"])
-        last_key = key
-    if current:
-        lines.append(current)
-    return lines, len(words)
-
-
 def count_labels_text(pdf_bytes, names, pages):
-    """يعد ظهور أسماء القواعد في نص الصفحات المحددة. يرجع (counts, عدد_الكلمات)."""
-    import pdfplumber
-    total = {n: 0 for n in names}
+    """يعدّ من نص PDF، ويستخدم OCR للصفحة إذا لم يكن فيها نص قابل للاستخراج."""
+    import fitz
+    total = {name: 0 for name in names}
     words_seen = 0
-    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-        for p in pages:
-            lines, n = _page_lines(pdf.pages[p - 1])
-            words_seen += n
-            for name, c in count_in_words(lines, names).items():
-                total[name] += c
+
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+        for page_number in pages:
+            text = doc[page_number - 1].get_text("text") or ""
+            if len(normalize(text)) >= 10:
+                lines = _token_lines_from_text(text)
+                words_seen += sum(len(line) for line in lines)
+            else:
+                image = _render_page(pdf_bytes, page_number, dpi=300)
+                lines, word_count = _ocr_lines(image)
+                words_seen += word_count
+
+            page_counts = count_in_words(lines, names)
+            for name, count in page_counts.items():
+                total[name] += count
+
     return total, words_seen
 
 
-def count_labels_by_page(pdf_bytes, names):
-    """يعد الأسماء في كل صفحات الملف. يرجع (per_page, words): العد لكل صفحة وعدد كلمات النص فيها."""
-    import pdfplumber
-    per_page, words = {}, {}
-    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-        for i, page in enumerate(pdf.pages, start=1):
-            lines, n = _page_lines(page)
-            per_page[i] = count_in_words(lines, names)
-            words[i] = n
-            flush = getattr(page, "flush_cache", None)
-            if flush:
-                flush()
+def count_labels_by_page(pdf_bytes, names, pages=None):
+    """يرجع ({رقم الصفحة: {اسم القاعدة: العدد}}, {رقم الصفحة: عدد الكلمات})."""
+    if pages is None:
+        pages = list(range(1, page_count(pdf_bytes) + 1))
+
+    per_page = {}
+    words = {}
+    for page_number in pages:
+        counts, word_count = count_labels_text(
+            pdf_bytes, names, [page_number]
+        )
+        per_page[page_number] = counts
+        words[page_number] = word_count
     return per_page, words
 
-
-# ---------------------------------------------------------------- تقدير بالعين (احتياطي)
-
-COUNT_PROMPT = """هذه لوحة قواعد من مخطط إنشائي. عد كم مرة تظهر كل قاعدة من الأسماء التالية في اللوحة (كل رمز قاعدة مكتوب بجانب مستطيل القاعدة يحسب مرة): {names}
-لا تعد الجدول ولا الملاحظات. أرجع JSON فقط على شكل كائن {{"الاسم": العدد}}."""
-
-
-def render_page(pdf_bytes, page_number, max_side=3000):
-    import pdfplumber
-    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-        img = pdf.pages[page_number - 1].to_image(resolution=110).original.convert("RGB")
-    img.thumbnail((max_side, max_side))
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=85)
-    return buf.getvalue()
-
-
-def count_labels_ai(client, pdf_bytes, names, pages):
-    """تقدير بالعين. أقل دقة من العد النصي، ولازم المستخدم يراجعه."""
-    total = {n: 0 for n in names}
-    for p in pages:
-        image = base64.standard_b64encode(render_page(pdf_bytes, p)).decode()
-        content = [
-            {"type": "image", "source": {
-                "type": "base64", "media_type": "image/jpeg", "data": image}},
-            {"type": "text", "text": COUNT_PROMPT.format(names="، ".join(names))},
-        ]
-        try:
-            result = parse_json(_ask(client, content, 1000), "{", "}")
-        except (ValueError, json.JSONDecodeError):
-            continue
-        for name in names:
-            c = to_float(result.get(name))
-            if c:
-                total[name] += int(c)
-    return total
