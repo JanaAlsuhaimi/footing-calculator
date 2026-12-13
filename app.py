@@ -63,6 +63,14 @@ def norm_ar(text: str) -> str:
     return _JUNK.sub("", s)
 
 
+def _fill_defaults(df: pd.DataFrame) -> pd.DataFrame:
+    out = df[COLUMNS].copy()
+    out["plain_depth"] = pd.to_numeric(out["plain_depth"], errors="coerce").fillna(0.10)
+    out["diameter"] = pd.to_numeric(out["diameter"], errors="coerce").fillna(14.0)
+    out["layers"] = pd.to_numeric(out["layers"], errors="coerce").fillna(1.0)
+    return out
+
+
 def load_base_table() -> pd.DataFrame:
     csv_file = Path(__file__).resolve().parent / "footings.csv"
     if csv_file.exists():
@@ -72,28 +80,47 @@ def load_base_table() -> pd.DataFrame:
                 for col in COLUMNS:
                     if col not in df.columns:
                         df[col] = None
-                return df[COLUMNS].copy()
+                return _fill_defaults(df)
         except Exception:
             pass
-    return pd.DataFrame(DEFAULT_FOOTINGS)[COLUMNS].copy()
+    return _fill_defaults(pd.DataFrame(DEFAULT_FOOTINGS)[COLUMNS])
 
 
-def _count_in_compact_text(compact: str, patterns: dict[str, list[str]], counts: dict[str, int]) -> None:
-    for n, vars_list in patterns.items():
-        hits = max((len(re.findall(re.escape(v), compact)) for v in vars_list), default=0)
-        counts[n] += hits
+def _name_variants(name: str) -> list[str]:
+    base = norm_ar(name)
+    if not base:
+        return []
+    no_slash = re.sub(r"[/\\\-_]+", "", base)
+    candidates = {base, base[::-1], no_slash, no_slash[::-1]}
+    return [c for c in candidates if len(c) >= 1]
+
+
+def _count_in_text_smart(text: str, names: list[str], counts: dict[str, int]) -> None:
+    compact = norm_ar(text)
+    if not compact:
+        return
+    for n in names:
+        variants = _name_variants(n)
+        best_hits = 0
+        for v in variants:
+            if v in ("ق", "م"):
+                pattern = rf"(?<![ا-ي0-9]){re.escape(v)}(?![ا-ي0-9])"
+            else:
+                pattern = re.escape(v)
+            hits = len(re.findall(pattern, compact))
+            if hits > best_hits:
+                best_hits = hits
+        counts[n] += best_hits
 
 
 def count_from_pdf_text(pdf_bytes: bytes, names: list[str]) -> tuple[dict[str, int], int]:
     counts = {n: 0 for n in names}
     total_words = 0
-    patterns = {n: [norm_ar(n), norm_ar(n)[::-1]] for n in names if norm_ar(n)}
-
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
         for page in pdf.pages:
             raw = page.extract_text() or ""
             total_words += len(raw.split())
-            _count_in_compact_text(norm_ar(raw), patterns, counts)
+            _count_in_text_smart(raw, names, counts)
     return counts, total_words
 
 
@@ -105,16 +132,15 @@ def count_from_pdf_ocr(pdf_bytes: bytes, names: list[str]) -> tuple[dict[str, in
     except ImportError:
         return counts, False
 
-    patterns = {n: [norm_ar(n), norm_ar(n)[::-1]] for n in names if norm_ar(n)}
     ocr_worked = False
     try:
         with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
             for page in pdf.pages:
-                img = page.to_image(resolution=250).original.convert("RGB")
-                ocr_text = pytesseract.image_to_string(img, lang="ara+eng") or ""
+                img = page.to_image(resolution=300).original.convert("RGB")
+                ocr_text = pytesseract.image_to_string(img, lang="ara+eng", config="--psm 6") or ""
                 if ocr_text.strip():
                     ocr_worked = True
-                _count_in_compact_text(norm_ar(ocr_text), patterns, counts)
+                _count_in_text_smart(ocr_text, names, counts)
     except Exception:
         return counts, False
     return counts, ocr_worked
@@ -126,6 +152,12 @@ def show_results(edited: pd.DataFrame, waste_pct: float, cover_m: float):
         rec = {k: (None if pd.isna(v) else v) for k, v in rec.items()}
         if not rec.get("name"):
             continue
+        if rec.get("plain_depth") is None:
+            rec["plain_depth"] = 0.10
+        if rec.get("diameter") is None:
+            rec["diameter"] = 14.0
+        if rec.get("layers") is None:
+            rec["layers"] = 1.0
         bad = missing_fields(rec)
         if bad:
             incomplete.append(f"{rec['name']} (ناقص: {', '.join(LABELS[b] for b in bad)})")
