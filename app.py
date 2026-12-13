@@ -49,13 +49,15 @@ def get_client():
     return anthropic.Anthropic(api_key=api_key)
 
 
-def show_results(edited):
+def show_results(edited, skip_empty_count=False):
     """يحسب من الجدول ويعرض النتائج. يستعمله الوضعان (تلقائي ويدوي)."""
     ready, incomplete = [], []
     for rec in edited.to_dict("records"):
         rec = {k: (None if pd.isna(v) else v) for k, v in rec.items()}
         if not rec.get("name"):
             continue
+        if skip_empty_count and rec.get("count") is None:
+            continue                      # ما انكتب لها عدد: نتجاهلها بدون تنبيه
         bad = missing_fields(rec)
         if bad:
             incomplete.append(f"{rec['name']} (ناقص: {', '.join(LABELS[b] for b in bad)})")
@@ -81,20 +83,31 @@ def show_results(edited):
 
 # ------------------------------------------------------------------ الوضع اليدوي
 if manual:
-    st.subheader("أدخل جدول القواعد بنفسك")
-    st.caption("اكتب كل نموذج في صف: الاسم والعدد والمقاسات بالمتر. الصفوف الفاضية تتجاهل. "
-               "تقدر تضيف صفوف بزر + أسفل الجدول.")
-    blank = pd.DataFrame({
-        "name": [""] * 8, "count": [None] * 8, "length": [None] * 8, "width": [None] * 8,
-        "depth": [None] * 8, "plain_length": [None] * 8, "plain_width": [None] * 8,
-        "plain_depth": [0.10] * 8, "bars_per_m": [None] * 8, "diameter": [14.0] * 8,
-        "layers": [1.0] * 8})
-    for col in COLUMNS[1:]:
-        blank[col] = blank[col].astype(float)
+    st.subheader("اكتب عدد كل قاعدة فقط")
+    st.caption("المقاسات جاهزة من جدول القواعد. اكتب العدد في عمود \"العدد\" والحساب يتحدث لحاله. "
+               "القواعد اللي ما كتبت لها عدد تتجاهل. لو مقاسات مشروعك تختلف، عدّلها في الجدول.")
+    # الاسم، الطول، العرض، العمق، طول عادية، عرض عادية، أسياخ/م، الطبقات
+    DEFAULTS = [
+        ("ق ر", 1.00, 1.00, 0.30, 1.20, 1.20, 5, 1),
+        ("ق /", 1.20, 1.00, 0.40, 1.40, 1.20, 5, 1),
+        ("ق /١", 1.40, 1.20, 0.40, 1.60, 1.40, 5, 1),
+        ("ق ١", 1.60, 1.30, 0.45, 1.80, 1.50, 6, 1),
+        ("ق ٢", 1.80, 1.40, 0.45, 2.00, 1.60, 6, 1),
+        ("ق ٣", 2.00, 1.50, 0.50, 2.20, 1.70, 6, 1),
+        ("ق ٤", 2.15, 1.55, 0.50, 2.35, 1.75, 6, 1),
+        ("ق ٥", 2.35, 1.65, 0.55, 2.55, 1.85, 7, 1),
+        ("ق ٦", 2.50, 1.70, 0.55, 2.70, 1.90, 7, 1),
+        ("ق م", 2.30, 2.20, 0.40, 2.50, 2.40, 5, 2),   # في الجدول "من الرسم": راجع مقاسها
+    ]
+    blank = pd.DataFrame(
+        [dict(name=n, count=None, length=l, width=w, depth=d, plain_length=pl,
+              plain_width=pw, plain_depth=0.10, bars_per_m=b, diameter=14.0, layers=ly)
+         for n, l, w, d, pl, pw, b, ly in DEFAULTS])[COLUMNS]
+    blank["count"] = blank["count"].astype(float)
     edited = st.data_editor(
         blank, num_rows="dynamic", key="manual_editor",
         column_config={k: st.column_config.Column(v) for k, v in LABELS.items() if k != "source"})
-    show_results(edited)
+    show_results(edited, skip_empty_count=True)
     st.stop()
 
 
