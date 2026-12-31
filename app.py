@@ -6,6 +6,8 @@ import streamlit as st
 from footings import calculate, read_footings
 from pdf_agent import (
     count_footings_from_pdf,
+    crop_png_by_ratio,
+    draw_crop_preview,
     inspect_pdf,
     render_annotated_page,
     render_page_png,
@@ -27,15 +29,7 @@ with st.sidebar:
         "النموذج",
         options=["gemini-3.8-flash", "gemini-3.5-flash-lite"],
         index=0,
-    )
-    st.divider()
-    use_exclude = st.checkbox("استبعاد منطقة الجدول (للعدّ النصي)", value=False)
-    ex_x0, ex_x1 = st.slider("الحد الأفقي %", 0, 100, (65, 100), disabled=not use_exclude)
-    ex_y0, ex_y1 = st.slider("الحد الرأسي %", 0, 100, (0, 100), disabled=not use_exclude)
-    exclude_ratio = (
-        (ex_x0 / 100.0, ex_y0 / 100.0, ex_x1 / 100.0, ex_y1 / 100.0)
-        if use_exclude
-        else None
+        help="gemini-3.8-flash أدق بكثير في قراءة المخططات العربية",
     )
 
 waste = st.number_input("هالك الحديد %", min_value=0.0, max_value=30.0, value=0.0)
@@ -74,49 +68,81 @@ if uploaded:
             with col_c:
                 rotation = st.selectbox("تدوير الصفحة", options=[0, 90, 180, 270], index=0)
 
-            with st.expander("معاينة الصفحة بعد التدوير"):
-                st.image(
-                    render_page_png(file_bytes, plan_idx, zoom=1.2, rotate=rotation),
-                    use_container_width=True,
-                )
+            use_crop = st.checkbox("قصّ الجدول واللوحة منفصلين (موصى به لدقة أعلى)", value=True)
+            schedule_box = (0.0, 0.0, 1.0, 1.0)
+            plan_box = (0.0, 0.0, 1.0, 1.0)
 
-            c1, c2, c3 = st.columns(3)
-            with c1:
-                if st.button("اقرأ الجدول وعدّ بالذكاء الاصطناعي"):
-                    from ai_reader import read_drawing
+            if use_crop:
+                s_col, p_col = st.columns(2)
+                with s_col:
+                    st.caption("🟩 منطقة الجدول")
+                    sx0, sx1 = st.slider("الجدول أفقي %", 0, 100, (58, 92))
+                    sy0, sy1 = st.slider("الجدول رأسي %", 0, 100, (48, 72))
+                    schedule_box = (sx0 / 100.0, sy0 / 100.0, sx1 / 100.0, sy1 / 100.0)
+                with p_col:
+                    st.caption("🟦 منطقة اللوحة")
+                    px0, px1 = st.slider("اللوحة أفقي %", 0, 100, (12, 60))
+                    py0, py1 = st.slider("اللوحة رأسي %", 0, 100, (25, 72))
+                    plan_box = (px0 / 100.0, py0 / 100.0, px1 / 100.0, py1 / 100.0)
 
-                    with st.spinner("جاري قراءة المخطط وعدّ القواعد..."):
-                        try:
-                            plan_png = render_page_png(
-                                file_bytes, plan_idx, zoom=2.5, rotate=rotation
-                            )
-                            rows = read_drawing(plan_png, "image/png", api_key, model_name)
-                            st.session_state["footings_table"] = pd.DataFrame(rows)
-                            st.session_state.pop("annotated_preview", None)
-                            st.success(f"تم استخراج وعدّ {len(rows)} نموذج قاعدة.")
-                            st.warning("راجع الأعداد والأبعاد قبل الحساب.")
-                        except Exception as exc:
-                            st.error(f"تعذرت القراءة: {exc}")
+            with st.expander("معاينة الصفحة ومربعات القصّ", expanded=True):
+                preview_base = render_page_png(file_bytes, plan_idx, zoom=1.2, rotate=rotation)
+                if schedule_idx == plan_idx and use_crop:
+                    preview_img = draw_crop_preview(preview_base, schedule_box, plan_box)
+                elif use_crop:
+                    preview_img = draw_crop_preview(preview_base, None, plan_box)
+                else:
+                    preview_img = preview_base
+                st.image(preview_img, use_container_width=True)
 
-            with c2:
-                if st.button("استخرج الجدول فقط (تصفير الكونت)"):
+            b1, b2, b3 = st.columns(3)
+            with b1:
+                if st.button("1) اقرأ الجدول (المربع الأخضر)"):
                     from ai_reader import read_schedule
 
                     with st.spinner("جاري قراءة الجدول..."):
                         try:
-                            schedule_png = render_page_png(
-                                file_bytes, schedule_idx, zoom=2.5, rotate=rotation
-                            )
-                            rows = read_schedule(schedule_png, "image/png", api_key, model_name)
+                            full_png = render_page_png(file_bytes, schedule_idx, zoom=3.0, rotate=rotation)
+                            sched_png = crop_png_by_ratio(full_png, schedule_box) if use_crop else full_png
+                            rows = read_schedule(sched_png, "image/png", api_key, model_name)
                             df = pd.DataFrame(rows)
                             df["count"] = 0.0
                             st.session_state["footings_table"] = df
                             st.session_state.pop("annotated_preview", None)
-                            st.success(f"تم استخراج {len(rows)} قاعدة وتصفير الكونت.")
+                            st.success(f"تم استخراج {len(rows)} نموذج قاعدة وتصفير الكونت.")
                         except Exception as exc:
                             st.error(f"تعذرت قراءة الجدول: {exc}")
 
-            with c3:
+            with b2:
+                if st.button("2) عدّ القواعد بالذكاء (المربع الأزرق)"):
+                    from ai_reader import count_footings_with_ai
+
+                    current_df = st.session_state["footings_table"]
+                    target_names = [
+                        str(n).strip()
+                        for n in current_df.get("name", []).tolist()
+                        if str(n).strip()
+                    ]
+                    if not target_names:
+                        st.warning("استخرج الجدول أولاً أو أضف أسماء القواعد.")
+                    else:
+                        with st.spinner("جاري عدّ القواعد من اللوحة..."):
+                            try:
+                                full_png = render_page_png(file_bytes, plan_idx, zoom=3.0, rotate=rotation)
+                                plan_png = crop_png_by_ratio(full_png, plan_box) if use_crop else full_png
+                                counts = count_footings_with_ai(
+                                    plan_png, "image/png", target_names, api_key, model_name
+                                )
+                                updated_df = current_df.copy()
+                                updated_df["count"] = updated_df["name"].apply(
+                                    lambda n: float(counts.get(str(n).strip(), 0))
+                                )
+                                st.session_state["footings_table"] = updated_df
+                                st.success("تم العدّ من المربع الأزرق — راجع الأعداد قبل الحساب.")
+                            except Exception as exc:
+                                st.error(f"تعذر العدّ: {exc}")
+
+            with b3:
                 if st.button("عدّ نصي مباشر (Vector PDF)"):
                     current_df = st.session_state["footings_table"]
                     target_names = [
@@ -127,7 +153,7 @@ if uploaded:
                     with st.spinner("جاري العدّ النصي..."):
                         try:
                             counts, hits, is_vector = count_footings_from_pdf(
-                                file_bytes, plan_idx, target_names, exclude_ratio
+                                file_bytes, plan_idx, target_names, schedule_box if use_crop else None
                             )
                             if is_vector and hits:
                                 updated_df = current_df.copy()
@@ -136,7 +162,7 @@ if uploaded:
                                 )
                                 st.session_state["footings_table"] = updated_df
                                 preview_png, _ = render_annotated_page(
-                                    file_bytes, plan_idx, hits, exclude_ratio
+                                    file_bytes, plan_idx, hits, schedule_box if use_crop else None
                                 )
                                 st.session_state["annotated_preview"] = (
                                     preview_png,
@@ -145,7 +171,7 @@ if uploaded:
                                 )
                                 st.success(f"تم عدّ {len(hits)} قاعدة.")
                             else:
-                                st.warning("الصفحة لا تحتوي نصاً قابلاً للعدّ — استخدم زر الذكاء الاصطناعي.")
+                                st.warning("الصفحة لا تحتوي نصاً قابلاً للعدّ — استخدم زر العدّ بالذكاء الاصطناعي.")
                         except Exception as exc:
                             st.error(f"خطأ أثناء العدّ: {exc}")
 
