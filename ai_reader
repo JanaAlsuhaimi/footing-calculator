@@ -1,0 +1,86 @@
+import json
+import os
+
+from google import genai
+from google.genai import types
+
+DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+
+REQUIRED_KEYS = [
+    "name",
+    "count",
+    "length",
+    "width",
+    "depth",
+    "plain_length",
+    "plain_width",
+    "bars_per_m",
+    "layers",
+]
+
+PROMPT = """هذا ملف مخطط إنشائي (صورة أو PDF) يحتوي على لوحة القواعد وجدولها.
+لكل نموذج قاعدة استخرج المقاسات من الجدول وعد مرات ظهوره في اللوحة.
+أرجع JSON فقط بصيغة قائمة (list) تحتوي على عناصر بهذه المفاتيح بالضبط:
+name, count, length, width, depth, plain_length, plain_width, bars_per_m, layers
+- جميع المقاسات بالمتر (مثلاً 160 سم تصبح 1.6).
+- إذا لم تجد قيمة الخرسانة العادية plain_length أو plain_width اجمع 0.20 على طول/عرض القاعدة المسلحة.
+- الأرقام كلها يجب أن تكون قيم رقمية (numbers) ما عدا name يكون نص."""
+
+
+def _parse_json_list(raw_text):
+    """استخراج قائمة JSON بشكل آمن من رد النموذج."""
+    text = (raw_text or "").strip()
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        start = text.find("[")
+        end = text.rfind("]")
+        if start == -1 or end == -1 or end <= start:
+            raise ValueError("النموذج لم يرجع بيانات JSON صالحة. جرّب صورة/ملف أوضح.")
+        data = json.loads(text[start : end + 1])
+
+    if not isinstance(data, list):
+        raise ValueError("البيانات المستخرجة ليست قائمة قواعد صالحة.")
+
+    cleaned = []
+    for row in data:
+        if not isinstance(row, dict):
+            continue
+        item = {"name": str(row.get("name", "")).strip()}
+        for key in REQUIRED_KEYS:
+            if key == "name":
+                continue
+            val = row.get(key)
+            item[key] = float(val) if val is not None else 0.0
+        cleaned.append(item)
+
+    if not cleaned:
+        raise ValueError("لم يتم العثور على أي قواعد في الملف.")
+    return cleaned
+
+
+def read_drawing(file_bytes, media_type, api_key=None, model=None):
+    """يقرأ صورة (PNG/JPG) أو ملف PDF ويرجع قائمة القواعد."""
+    key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
+    if not key:
+        raise ValueError(
+            "مفتاح GEMINI_API_KEY غير موجود. أنشئ مفتاحاً مجانياً من "
+            "Google AI Studio وأضفه في متغير البيئة أو في القائمة الجانبية."
+        )
+
+    client = genai.Client(api_key=key)
+    selected_model = model or DEFAULT_MODEL
+
+    response = client.models.generate_content(
+        model=selected_model,
+        contents=[
+            types.Part.from_bytes(data=file_bytes, mime_type=media_type),
+            PROMPT,
+        ],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.0,
+        ),
+    )
+
+    return _parse_json_list(response.text)
