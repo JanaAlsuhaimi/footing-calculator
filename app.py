@@ -19,11 +19,59 @@ COLUMNS = [
     "plain_length", "plain_width", "bars_per_m", "layers",
 ]
 
+COL_LABELS = {
+    "ar": {
+        "name": "الاسم",
+        "count": "العدد",
+        "length": "الطول (م)",
+        "width": "العرض (م)",
+        "depth": "الارتفاع (م)",
+        "plain_length": "طول العادية (م)",
+        "plain_width": "عرض العادية (م)",
+        "bars_per_m": "أسياخ/م",
+        "layers": "الطبقات",
+    },
+    "en": {
+        "name": "Name",
+        "count": "Count",
+        "length": "Length (m)",
+        "width": "Width (m)",
+        "depth": "Depth (m)",
+        "plain_length": "Plain Length (m)",
+        "plain_width": "Plain Width (m)",
+        "bars_per_m": "Bars/m",
+        "layers": "Layers",
+    },
+}
+
+RESULT_LABELS = {
+    "ar": {
+        "name": "الاسم",
+        "count": "العدد",
+        "concrete": "مسلحة (م³)",
+        "plain": "عادية (م³)",
+        "steel": "الحديد (كجم)",
+    },
+    "en": {
+        "name": "Name",
+        "count": "Count",
+        "concrete": "RC Concrete (m³)",
+        "plain": "PC Concrete (m³)",
+        "steel": "Steel (kg)",
+    },
+}
+
 st.set_page_config(page_title="حاسبة القواعد", layout="wide")
 st.title("حاسبة القواعد")
 
 with st.sidebar:
     st.header("الإعدادات")
+    lang_choice = st.radio(
+        "لغة عناوين الجدول / Table Language",
+        options=["العربية", "English"],
+        horizontal=True,
+    )
+    lang = "ar" if lang_choice == "العربية" else "en"
     api_key = st.text_input(
         "Gemini API Key",
         value=os.environ.get("GEMINI_API_KEY", ""),
@@ -42,6 +90,19 @@ with st.sidebar:
         st.session_state["footings_table"] = df
         st.session_state.pop("annotated_preview", None)
         st.rerun()
+
+lbl = COL_LABELS[lang]
+input_col_config = {
+    "name": st.column_config.TextColumn(lbl["name"]),
+    "count": st.column_config.NumberColumn(lbl["count"], format="%d"),
+    "length": st.column_config.NumberColumn(lbl["length"], format="%.2f"),
+    "width": st.column_config.NumberColumn(lbl["width"], format="%.2f"),
+    "depth": st.column_config.NumberColumn(lbl["depth"], format="%.2f"),
+    "plain_length": st.column_config.NumberColumn(lbl["plain_length"], format="%.2f"),
+    "plain_width": st.column_config.NumberColumn(lbl["plain_width"], format="%.2f"),
+    "bars_per_m": st.column_config.NumberColumn(lbl["bars_per_m"], format="%.1f"),
+    "layers": st.column_config.NumberColumn(lbl["layers"], format="%d"),
+}
 
 waste = st.number_input("هالك الحديد %", min_value=0.0, max_value=30.0, value=0.0)
 
@@ -142,7 +203,7 @@ if uploaded:
                         st.session_state["footings_table"] = df
                         st.session_state.pop("annotated_preview", None)
                         st.success(f"تم استخراج {len(df)} نموذج قاعدة وعدّها ({int(df['count'].sum())} قاعدة).")
-                        st.warning("راجع الأبعاد والأعداد قبل الحساب.")
+                        st.warning("راجع الأبعاد والتسليح (أسياخ/م) والأعداد قبل الحساب.")
                     except Exception as exc:
                         st.error(f"تعذرت القراءة: {exc}")
 
@@ -255,6 +316,7 @@ with col_reset:
 
 edited = st.data_editor(
     st.session_state["footings_table"],
+    column_config=input_col_config,
     num_rows="dynamic",
     use_container_width=True,
 )
@@ -269,7 +331,8 @@ if st.button("احسب"):
         st.warning("الجدول فارغ — اقرأ المخطط أولاً أو أضف القواعد يدوياً.")
     else:
         results, total = calculate(rows, waste / 100)
-        res_df = pd.DataFrame(results + [total])
+        res_df = pd.DataFrame(results + [total]).rename(columns=RESULT_LABELS[lang])
+        st.subheader("النتائج")
         st.dataframe(res_df, use_container_width=True)
         st.download_button(
             "تحميل النتائج (CSV)",
