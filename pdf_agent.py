@@ -73,6 +73,50 @@ def render_page_png(pdf_bytes, page_index=0, zoom=2.0, rotate=0):
         doc.close()
 
 
+def crop_png_by_ratio(png_bytes, box_ratio):
+    img = Image.open(io.BytesIO(png_bytes))
+    w, h = img.size
+    x0, y0, x1, y1 = box_ratio
+    crop_box = (
+        max(0, int(x0 * w)),
+        max(0, int(y0 * h)),
+        min(w, int(x1 * w)),
+        min(h, int(y1 * h)),
+    )
+    out = io.BytesIO()
+    img.crop(crop_box).save(out, format="PNG")
+    return out.getvalue()
+
+
+def draw_crop_preview(png_bytes, schedule_box=None, plan_box=None):
+    img = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
+    overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    w, h = img.size
+
+    if schedule_box is not None:
+        x0, y0, x1, y1 = schedule_box
+        draw.rectangle(
+            (x0 * w, y0 * h, x1 * w, y1 * h),
+            fill=(25, 135, 84, 30),
+            outline=(25, 135, 84, 240),
+            width=4,
+        )
+
+    if plan_box is not None:
+        x0, y0, x1, y1 = plan_box
+        draw.rectangle(
+            (x0 * w, y0 * h, x1 * w, y1 * h),
+            fill=(13, 110, 253, 25),
+            outline=(13, 110, 253, 240),
+            width=4,
+        )
+
+    out = io.BytesIO()
+    Image.alpha_composite(img, overlay).convert("RGB").save(out, format="PNG")
+    return out.getvalue()
+
+
 def _extract_spans(page):
     data = page.get_text("dict")
     spans = []
@@ -110,7 +154,6 @@ def _is_inside_box(bbox, box):
 
 
 def _is_duplicate_hit(existing_hits, name, bbox, tol=8.0):
-    # تجنب تكرار العدّ عند وجود طبقات نصية متطابقة فوق بعضها في AutoCAD
     cx = (bbox[0] + bbox[2]) / 2.0
     cy = (bbox[1] + bbox[3]) / 2.0
     for h in existing_hits:
@@ -214,9 +257,8 @@ def render_annotated_page(pdf_bytes, page_index=0, hits=None, exclude_box_ratio=
             width=3,
         )
 
-    combined = Image.alpha_composite(img, overlay).convert("RGB")
     out = io.BytesIO()
-    combined.save(out, format="PNG")
+    Image.alpha_composite(img, overlay).convert("RGB").save(out, format="PNG")
     return out.getvalue(), name_colors
 
 
