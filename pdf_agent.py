@@ -49,7 +49,7 @@ def inspect_pdf(pdf_bytes):
             pages.append(
                 {
                     "index": i,
-                    "label": f"صفحة {i + 1} ({'Vector نصي' if is_vector else 'صورة/ممسوحة'})",
+                    "label": f"صفحة {i + 1} ({'Vector نصي' if is_vector else 'صورة/رسم'})",
                     "is_vector": is_vector,
                     "char_count": len(raw_text),
                     "width": page.rect.width,
@@ -61,11 +61,13 @@ def inspect_pdf(pdf_bytes):
     return pages
 
 
-def render_page_png(pdf_bytes, page_index=0, zoom=2.0):
+def render_page_png(pdf_bytes, page_index=0, zoom=2.0, rotate=0):
     _require_fitz()
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     try:
-        pix = doc[page_index].get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+        page = doc[page_index]
+        mat = fitz.Matrix(zoom, zoom).prerotate(rotate)
+        pix = page.get_pixmap(matrix=mat, alpha=False)
         return pix.tobytes("png")
     finally:
         doc.close()
