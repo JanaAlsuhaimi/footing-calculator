@@ -60,4 +60,5 @@ edited = st.data_editor(table, num_rows="dynamic", use_container_width=True)
 if st.button("احسب"):
     rows = edited.dropna().to_dict("records")
     results, total = calculate(rows, waste / 100)
-    st.dataframe(pd.DataFrame(results + [total]), 
+    st.dataframe(pd.DataFrame(results + [total]), use_container_width=True)
+                 
