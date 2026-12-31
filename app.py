@@ -29,7 +29,7 @@ with st.sidebar:
         index=0,
     )
     st.divider()
-    use_exclude = st.checkbox("استبعاد منطقة الجدول من العدّ", value=False)
+    use_exclude = st.checkbox("استبعاد منطقة الجدول (للعدّ النصي)", value=False)
     ex_x0, ex_x1 = st.slider("الحد الأفقي %", 0, 100, (65, 100), disabled=not use_exclude)
     ex_y0, ex_y1 = st.slider("الحد الرأسي %", 0, 100, (0, 100), disabled=not use_exclude)
     exclude_ratio = (
@@ -41,7 +41,9 @@ with st.sidebar:
 waste = st.number_input("هالك الحديد %", min_value=0.0, max_value=30.0, value=0.0)
 
 if "footings_table" not in st.session_state:
-    st.session_state["footings_table"] = pd.DataFrame(read_footings("footings.csv"))
+    df = pd.DataFrame(read_footings("footings.csv"))
+    df["count"] = 0.0
+    st.session_state["footings_table"] = df
 
 uploaded = st.file_uploader("ارفع ملف المخطط (PDF أو صورة)", type=["pdf", "png", "jpg", "jpeg"])
 
@@ -56,7 +58,7 @@ if uploaded:
 
         if pages:
             labels = [p["label"] for p in pages]
-            col_a, col_b = st.columns(2)
+            col_a, col_b, col_c = st.columns([2, 2, 1])
             with col_a:
                 schedule_idx = st.selectbox(
                     "صفحة جدول القواعد",
@@ -69,31 +71,60 @@ if uploaded:
                     range(len(pages)),
                     format_func=lambda i: labels[i],
                 )
+            with col_c:
+                rotation = st.selectbox("تدوير الصفحة", options=[0, 90, 180, 270], index=0)
 
-            c1, c2 = st.columns(2)
+            with st.expander("معاينة الصفحة بعد التدوير"):
+                st.image(
+                    render_page_png(file_bytes, plan_idx, zoom=1.2, rotate=rotation),
+                    use_container_width=True,
+                )
+
+            c1, c2, c3 = st.columns(3)
             with c1:
-                if st.button("1) استخرج جدول القواعد"):
+                if st.button("اقرأ الجدول وعدّ بالذكاء الاصطناعي"):
+                    from ai_reader import read_drawing
+
+                    with st.spinner("جاري قراءة المخطط وعدّ القواعد..."):
+                        try:
+                            plan_png = render_page_png(
+                                file_bytes, plan_idx, zoom=2.5, rotate=rotation
+                            )
+                            rows = read_drawing(plan_png, "image/png", api_key, model_name)
+                            st.session_state["footings_table"] = pd.DataFrame(rows)
+                            st.session_state.pop("annotated_preview", None)
+                            st.success(f"تم استخراج وعدّ {len(rows)} نموذج قاعدة.")
+                            st.warning("راجع الأعداد والأبعاد قبل الحساب.")
+                        except Exception as exc:
+                            st.error(f"تعذرت القراءة: {exc}")
+
+            with c2:
+                if st.button("استخرج الجدول فقط (تصفير الكونت)"):
                     from ai_reader import read_schedule
 
                     with st.spinner("جاري قراءة الجدول..."):
                         try:
-                            schedule_png = render_page_png(file_bytes, schedule_idx)
+                            schedule_png = render_page_png(
+                                file_bytes, schedule_idx, zoom=2.5, rotate=rotation
+                            )
                             rows = read_schedule(schedule_png, "image/png", api_key, model_name)
-                            st.session_state["footings_table"] = pd.DataFrame(rows)
+                            df = pd.DataFrame(rows)
+                            df["count"] = 0.0
+                            st.session_state["footings_table"] = df
                             st.session_state.pop("annotated_preview", None)
-                            st.success(f"تم استخراج {len(rows)} قاعدة.")
+                            st.success(f"تم استخراج {len(rows)} قاعدة وتصفير الكونت.")
                         except Exception as exc:
                             st.error(f"تعذرت قراءة الجدول: {exc}")
 
-            with c2:
-                if st.button("2) عدّ القواعد من اللوحة"):
+            with c3:
+                if st.button("عدّ نصي مباشر (Vector PDF)"):
                     current_df = st.session_state["footings_table"]
                     target_names = [
                         str(n).strip()
                         for n in current_df.get("name", []).tolist()
                         if str(n).strip()
                     ]
-                    with st.spinner("جاري العدّ..."):
+                    with st.spinner("جاري العدّ النصي..."):
                         try:
                             counts, hits, is_vector = count_footings_from_pdf(
                                 file_bytes, plan_idx, target_names, exclude_ratio
@@ -114,21 +145,9 @@ if uploaded:
                                 )
                                 st.success(f"تم عدّ {len(hits)} قاعدة.")
                             else:
-                                st.warning("لم يُعثر على نص مطابق في الصفحة. جرّب البديل بالذكاء الاصطناعي.")
+                                st.warning("الصفحة لا تحتوي نصاً قابلاً للعدّ — استخدم زر الذكاء الاصطناعي.")
                         except Exception as exc:
                             st.error(f"خطأ أثناء العدّ: {exc}")
-
-            if st.button("بديل: اقرأ وعدّ بالذكاء الاصطناعي"):
-                from ai_reader import read_drawing
-
-                with st.spinner("جاري التحليل..."):
-                    try:
-                        plan_png = render_page_png(file_bytes, plan_idx)
-                        rows = read_drawing(plan_png, "image/png", api_key, model_name)
-                        st.session_state["footings_table"] = pd.DataFrame(rows)
-                        st.warning("راجع الأعداد قبل الحساب.")
-                    except Exception as exc:
-                        st.error(f"تعذرت القراءة: {exc}")
 
             if "annotated_preview" in st.session_state:
                 preview_png, counts, total_hits = st.session_state["annotated_preview"]
@@ -136,7 +155,7 @@ if uploaded:
                 st.image(preview_png, use_container_width=True)
                 st.caption(" | ".join(f"{k}: {v}" for k, v in counts.items()))
     else:
-        if st.button("اقرأ الصورة"):
+        if st.button("اقرأ الصورة وعدّ القواعد"):
             from ai_reader import read_drawing
 
             with st.spinner("جاري القراءة..."):
@@ -147,7 +166,15 @@ if uploaded:
                 except Exception as exc:
                     st.error(f"تعذرت القراءة: {exc}")
 
-st.subheader("جدول القواعد")
+col_title, col_reset = st.columns([4, 1])
+with col_title:
+    st.subheader("جدول القواعد")
+with col_reset:
+    if st.button("تصفير الكونت"):
+        st.session_state["footings_table"]["count"] = 0.0
+        st.session_state.pop("annotated_preview", None)
+        st.rerun()
+
 edited = st.data_editor(
     st.session_state["footings_table"],
     num_rows="dynamic",
