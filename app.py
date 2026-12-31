@@ -14,6 +14,11 @@ from pdf_agent import (
     validate_footings,
 )
 
+COLUMNS = [
+    "name", "count", "length", "width", "depth",
+    "plain_length", "plain_width", "bars_per_m", "layers",
+]
+
 st.set_page_config(page_title="حاسبة القواعد", layout="wide")
 st.title("حاسبة القواعد")
 
@@ -29,15 +34,19 @@ with st.sidebar:
         "النموذج",
         options=["gemini-3.8-flash", "gemini-3.5-flash-lite"],
         index=0,
-        help="gemini-3.8-flash أدق بكثير في قراءة المخططات العربية",
     )
+    st.divider()
+    if st.button("تحميل جدول تجريبي (CSV)"):
+        df = pd.DataFrame(read_footings("footings.csv"))
+        df["count"] = 0.0
+        st.session_state["footings_table"] = df
+        st.session_state.pop("annotated_preview", None)
+        st.rerun()
 
 waste = st.number_input("هالك الحديد %", min_value=0.0, max_value=30.0, value=0.0)
 
 if "footings_table" not in st.session_state:
-    df = pd.DataFrame(read_footings("footings.csv"))
-    df["count"] = 0.0
-    st.session_state["footings_table"] = df
+    st.session_state["footings_table"] = pd.DataFrame(columns=COLUMNS)
 
 uploaded = st.file_uploader("ارفع ملف المخطط (PDF أو صورة)", type=["pdf", "png", "jpg", "jpeg"])
 
@@ -52,23 +61,37 @@ if uploaded:
 
         if pages:
             labels = [p["label"] for p in pages]
-            col_a, col_b, col_c = st.columns([2, 2, 1])
-            with col_a:
-                schedule_idx = st.selectbox(
-                    "صفحة جدول القواعد",
-                    range(len(pages)),
-                    format_func=lambda i: labels[i],
-                )
-            with col_b:
-                plan_idx = st.selectbox(
-                    "صفحة لوحة القواعد",
-                    range(len(pages)),
-                    format_func=lambda i: labels[i],
-                )
-            with col_c:
-                rotation = st.selectbox("تدوير الصفحة", options=[0, 90, 180, 270], index=0)
+            same_page = st.checkbox("الجدول واللوحة في نفس الصفحة", value=True)
 
-            use_crop = st.checkbox("قصّ الجدول واللوحة منفصلين (موصى به لدقة أعلى)", value=True)
+            if same_page:
+                c_p, c_r = st.columns([3, 1])
+                with c_p:
+                    plan_idx = st.selectbox(
+                        "صفحة القواعد",
+                        range(len(pages)),
+                        format_func=lambda i: labels[i],
+                    )
+                    schedule_idx = plan_idx
+                with c_r:
+                    rotation = st.selectbox("تدوير الصفحة", options=[0, 90, 180, 270], index=3)
+            else:
+                c_a, c_b, c_r = st.columns([2, 2, 1])
+                with c_a:
+                    schedule_idx = st.selectbox(
+                        "صفحة جدول القواعد",
+                        range(len(pages)),
+                        format_func=lambda i: labels[i],
+                    )
+                with c_b:
+                    plan_idx = st.selectbox(
+                        "صفحة لوحة القواعد",
+                        range(len(pages)),
+                        format_func=lambda i: labels[i],
+                    )
+                with c_r:
+                    rotation = st.selectbox("تدوير الصفحة", options=[0, 90, 180, 270], index=3)
+
+            use_crop = st.checkbox("قصّ الجدول واللوحة منفصلين (موصى به)", value=True)
             schedule_box = (0.0, 0.0, 1.0, 1.0)
             plan_box = (0.0, 0.0, 1.0, 1.0)
 
@@ -76,8 +99,8 @@ if uploaded:
                 s_col, p_col = st.columns(2)
                 with s_col:
                     st.caption("🟩 منطقة الجدول")
-                    sx0, sx1 = st.slider("الجدول أفقي %", 0, 100, (58, 92))
-                    sy0, sy1 = st.slider("الجدول رأسي %", 0, 100, (48, 72))
+                    sx0, sx1 = st.slider("الجدول أفقي %", 0, 100, (66, 94))
+                    sy0, sy1 = st.slider("الجدول رأسي %", 0, 100, (55, 86))
                     schedule_box = (sx0 / 100.0, sy0 / 100.0, sx1 / 100.0, sy1 / 100.0)
                 with p_col:
                     st.caption("🟦 منطقة اللوحة")
@@ -87,7 +110,7 @@ if uploaded:
 
             with st.expander("معاينة الصفحة ومربعات القصّ", expanded=True):
                 preview_base = render_page_png(file_bytes, plan_idx, zoom=1.2, rotate=rotation)
-                if schedule_idx == plan_idx and use_crop:
+                if same_page and use_crop:
                     preview_img = draw_crop_preview(preview_base, schedule_box, plan_box)
                 elif use_crop:
                     preview_img = draw_crop_preview(preview_base, None, plan_box)
@@ -95,9 +118,37 @@ if uploaded:
                     preview_img = preview_base
                 st.image(preview_img, use_container_width=True)
 
+            if st.button("قراءة الجدول وعدّ القواعد تلقائياً", type="primary"):
+                from ai_reader import count_footings_with_ai, read_schedule
+
+                with st.spinner("جاري قراءة الجدول وعدّ القواعد..."):
+                    try:
+                        sched_full = render_page_png(file_bytes, schedule_idx, zoom=3.0, rotate=rotation)
+                        sched_png = crop_png_by_ratio(sched_full, schedule_box) if use_crop else sched_full
+                        rows = read_schedule(sched_png, "image/png", api_key, model_name)
+                        df = pd.DataFrame(rows)
+                        target_names = [str(n).strip() for n in df["name"].tolist() if str(n).strip()]
+
+                        plan_full = (
+                            sched_full
+                            if schedule_idx == plan_idx
+                            else render_page_png(file_bytes, plan_idx, zoom=3.0, rotate=rotation)
+                        )
+                        plan_png = crop_png_by_ratio(plan_full, plan_box) if use_crop else plan_full
+                        counts = count_footings_with_ai(
+                            plan_png, "image/png", target_names, api_key, model_name
+                        )
+                        df["count"] = df["name"].apply(lambda n: float(counts.get(str(n).strip(), 0)))
+                        st.session_state["footings_table"] = df
+                        st.session_state.pop("annotated_preview", None)
+                        st.success(f"تم استخراج {len(df)} نموذج قاعدة وعدّها ({int(df['count'].sum())} قاعدة).")
+                        st.warning("راجع الأبعاد والأعداد قبل الحساب.")
+                    except Exception as exc:
+                        st.error(f"تعذرت القراءة: {exc}")
+
             b1, b2, b3 = st.columns(3)
             with b1:
-                if st.button("1) اقرأ الجدول (المربع الأخضر)"):
+                if st.button("1) الجدول فقط"):
                     from ai_reader import read_schedule
 
                     with st.spinner("جاري قراءة الجدول..."):
@@ -114,7 +165,7 @@ if uploaded:
                             st.error(f"تعذرت قراءة الجدول: {exc}")
 
             with b2:
-                if st.button("2) عدّ القواعد بالذكاء (المربع الأزرق)"):
+                if st.button("2) العدّ فقط (بالذكاء)"):
                     from ai_reader import count_footings_with_ai
 
                     current_df = st.session_state["footings_table"]
@@ -124,9 +175,9 @@ if uploaded:
                         if str(n).strip()
                     ]
                     if not target_names:
-                        st.warning("استخرج الجدول أولاً أو أضف أسماء القواعد.")
+                        st.warning("اقرأ الجدول أولاً أو أضف أسماء القواعد.")
                     else:
-                        with st.spinner("جاري عدّ القواعد من اللوحة..."):
+                        with st.spinner("جاري العدّ..."):
                             try:
                                 full_png = render_page_png(file_bytes, plan_idx, zoom=3.0, rotate=rotation)
                                 plan_png = crop_png_by_ratio(full_png, plan_box) if use_crop else full_png
@@ -138,12 +189,12 @@ if uploaded:
                                     lambda n: float(counts.get(str(n).strip(), 0))
                                 )
                                 st.session_state["footings_table"] = updated_df
-                                st.success("تم العدّ من المربع الأزرق — راجع الأعداد قبل الحساب.")
+                                st.success("تم العدّ — راجع الأعداد قبل الحساب.")
                             except Exception as exc:
                                 st.error(f"تعذر العدّ: {exc}")
 
             with b3:
-                if st.button("عدّ نصي مباشر (Vector PDF)"):
+                if st.button("عدّ نصي (Vector PDF)"):
                     current_df = st.session_state["footings_table"]
                     target_names = [
                         str(n).strip()
@@ -171,7 +222,7 @@ if uploaded:
                                 )
                                 st.success(f"تم عدّ {len(hits)} قاعدة.")
                             else:
-                                st.warning("الصفحة لا تحتوي نصاً قابلاً للعدّ — استخدم زر العدّ بالذكاء الاصطناعي.")
+                                st.warning("الصفحة لا تحتوي نصاً قابلاً للعدّ — استخدم العدّ بالذكاء الاصطناعي.")
                         except Exception as exc:
                             st.error(f"خطأ أثناء العدّ: {exc}")
 
@@ -181,7 +232,7 @@ if uploaded:
                 st.image(preview_png, use_container_width=True)
                 st.caption(" | ".join(f"{k}: {v}" for k, v in counts.items()))
     else:
-        if st.button("اقرأ الصورة وعدّ القواعد"):
+        if st.button("اقرأ الصورة وعدّ القواعد", type="primary"):
             from ai_reader import read_drawing
 
             with st.spinner("جاري القراءة..."):
@@ -197,7 +248,8 @@ with col_title:
     st.subheader("جدول القواعد")
 with col_reset:
     if st.button("تصفير الكونت"):
-        st.session_state["footings_table"]["count"] = 0.0
+        if not st.session_state["footings_table"].empty:
+            st.session_state["footings_table"]["count"] = 0.0
         st.session_state.pop("annotated_preview", None)
         st.rerun()
 
@@ -207,17 +259,21 @@ edited = st.data_editor(
     use_container_width=True,
 )
 
-for w in validate_footings(edited.dropna(how="all").to_dict("records")):
+rows_for_check = edited.dropna(how="all").to_dict("records")
+for w in validate_footings(rows_for_check):
     st.warning(w)
 
 if st.button("احسب"):
     rows = edited.dropna().to_dict("records")
-    results, total = calculate(rows, waste / 100)
-    res_df = pd.DataFrame(results + [total])
-    st.dataframe(res_df, use_container_width=True)
-    st.download_button(
-        "تحميل النتائج (CSV)",
-        data=res_df.to_csv(index=False).encode("utf-8-sig"),
-        file_name="footings_results.csv",
-        mime="text/csv",
-    )
+    if not rows:
+        st.warning("الجدول فارغ — اقرأ المخطط أولاً أو أضف القواعد يدوياً.")
+    else:
+        results, total = calculate(rows, waste / 100)
+        res_df = pd.DataFrame(results + [total])
+        st.dataframe(res_df, use_container_width=True)
+        st.download_button(
+            "تحميل النتائج (CSV)",
+            data=res_df.to_csv(index=False).encode("utf-8-sig"),
+            file_name="footings_results.csv",
+            mime="text/csv",
+        )
